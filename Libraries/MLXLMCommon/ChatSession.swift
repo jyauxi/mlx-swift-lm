@@ -1947,6 +1947,11 @@ public final class ChatSession {
                         let generationResult = await generation.task.value
                         needsExecutionFence = false
                         let completedGeneration = generationResult.consume()
+                        // Malformed logits stopped the iterator: fail before recording a
+                        // reply built from a truncated generation.
+                        if let failure = completedGeneration.tokenSelectionFailure {
+                            throw failure
+                        }
                         let generatedTokens = completedGeneration.generatedTokens
                         lmState = completedGeneration.state
                         mtpDrafterContinuation =
