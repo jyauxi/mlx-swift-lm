@@ -15,17 +15,23 @@ private final class FailingLogitsModel: Module, LanguageModel, KVCacheDimensionP
     let failAtCall: Int
     let malformed: @Sendable (Int) -> MLXArray
     let prefillReturnsLogits: Bool
+    let failsOnce: Bool
+    let usesCache: Bool
     private(set) var calls = 0
-    var kvHeads: [Int] { [] }
+    var kvHeads: [Int] { usesCache ? [1] : [] }
 
     init(
         vocabularySize: Int = 100, failAtCall: Int,
         prefillReturnsLogits: Bool = false,
+        failsOnce: Bool = false,
+        usesCache: Bool = false,
         malformed: @escaping @Sendable (Int) -> MLXArray = { _ in MLXArray([Float]()) }
     ) {
         self.vocabularySize = vocabularySize
         self.failAtCall = failAtCall
         self.prefillReturnsLogits = prefillReturnsLogits
+        self.failsOnce = failsOnce
+        self.usesCache = usesCache
         self.malformed = malformed
         super.init()
     }
@@ -40,7 +46,14 @@ private final class FailingLogitsModel: Module, LanguageModel, KVCacheDimensionP
     func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         calls += 1
         let tokenIds = inputs.reshaped(-1).asArray(Int.self)
-        if calls >= failAtCall { return malformed(tokenIds.count) }
+        // A cache-backed model advances its cache on every pass, the failing one included.
+        if let layer = cache?.first {
+            let rows = MLXArray.zeros([1, 1, tokenIds.count, 4])
+            _ = layer.update(keys: rows, values: rows)
+        }
+        if failsOnce ? calls == failAtCall : calls >= failAtCall {
+            return malformed(tokenIds.count)
+        }
         var logits = [Float](repeating: -100, count: tokenIds.count * vocabularySize)
         for (position, token) in tokenIds.enumerated() {
             logits[position * vocabularySize + (token * 31 + 7) % vocabularySize] = 100
@@ -74,8 +87,8 @@ struct TokenSelectionErrorTests {
         #expect(throws: TokenSelectionError.self) {
             try TokenSelectionError.validate(MLXArray.zeros([1, 0, 10]))
         }
-        #expect(throws: TokenSelectionError.malformedLogits(shape: [1, 2, 10], requiredPositions: 3))
-        {
+        let short = TokenSelectionError.malformedLogits(shape: [1, 2, 10], requiredPositions: 3)
+        #expect(throws: short) {
             try TokenSelectionError.validate(MLXArray.zeros([1, 2, 10]), positions: 3)
         }
     }
@@ -130,6 +143,22 @@ struct TokenSelectionErrorTests {
         await #expect(throws: TokenSelectionError.self) {
             _ = try await session.respond(to: "hello")
         }
+    }
+
+    @Test func chatSessionRecoversOnTheNextReply() async throws {
+        let model = FailingLogitsModel(failAtCall: 4, failsOnce: true, usesCache: true)
+        let processor = TestInputProcessor()
+        let context = ModelContext(
+            configuration: processor.configuration, model: model,
+            processor: processor, tokenizer: processor.tokenizer)
+        let session = ChatSession(
+            context, generateParameters: GenerateParameters(maxTokens: 8, temperature: 0))
+        await #expect(throws: TokenSelectionError.self) {
+            _ = try await session.respond(to: "hello")
+        }
+        // The failed pass was rolled back, so the next reply starts from a rebuilt cache.
+        let reply = try await session.respond(to: "hello again")
+        #expect(!reply.isEmpty)
     }
 
     /// A main model whose verification pass returns one position fewer than it was fed: a

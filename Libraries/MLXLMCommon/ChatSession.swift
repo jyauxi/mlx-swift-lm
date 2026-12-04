@@ -1947,15 +1947,28 @@ public final class ChatSession {
                         let generationResult = await generation.task.value
                         needsExecutionFence = false
                         let completedGeneration = generationResult.consume()
-                        // Malformed logits stopped the iterator: fail before recording a
-                        // reply built from a truncated generation.
-                        if let failure = completedGeneration.tokenSelectionFailure {
-                            throw failure
-                        }
+                        // Malformed logits stopped the iterator. The failed pass may have
+                        // advanced the cache or left a speculative round open, so drop that
+                        // cache and record nothing: the pass is rolled back like a cancelled
+                        // one and the next pass rebuilds from the retained messages. The
+                        // error is thrown once the rolled-back state is committed below.
+                        let tokenSelectionFailure = completedGeneration.tokenSelectionFailure
                         let generatedTokens = completedGeneration.generatedTokens
-                        lmState = completedGeneration.state
-                        mtpDrafterContinuation =
-                            completedGeneration.mtpDrafterContinuation
+                        if tokenSelectionFailure != nil {
+                            assistant.wasTerminatedByConsumer = true
+                            if conversation != nil {
+                                kvCache = KVCacheStorage(
+                                    try model.newCache(parameters: generateParameters),
+                                    plan: kvCachePlan)
+                                draftKVCache = nil
+                            }
+                            lmState = nil
+                            mtpDrafterContinuation = nil
+                        } else {
+                            lmState = completedGeneration.state
+                            mtpDrafterContinuation =
+                                completedGeneration.mtpDrafterContinuation
+                        }
 
                         if var currentConversation = conversation {
                             let recordedAssistant = currentConversation.record(
@@ -1993,6 +2006,10 @@ public final class ChatSession {
                                 mtpDrafterContinuation: mtpDrafterContinuation,
                                 conversation: conversation))
                         recordedStep = true
+
+                        if let tokenSelectionFailure {
+                            throw tokenSelectionFailure
+                        }
 
                         if let rejection = assistant.rejectedToolCalls.first,
                             failOnRejectedToolCall || toolDispatch != nil
