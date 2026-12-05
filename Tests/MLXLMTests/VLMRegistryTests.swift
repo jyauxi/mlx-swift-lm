@@ -97,9 +97,9 @@ final class VLMRegistryTests: XCTestCase {
         XCTAssertEqual(VLMRegistry.unlimitedOCR6bit.name, "mlx-community/Unlimited-OCR-6bit")
     }
 
-    /// Unlimited-OCR-2 keeps `model_type: unlimited-ocr` but adds sparse attention, which
-    /// this port does not build, so its config must fail to load instead of running as v1.
-    func testUnlimitedOCR2ConfigIsRefused() async throws {
+    /// A sparse-attention config that is not DASH's (`is_dash_config`) runs as Unlimited-OCR,
+    /// as in mlx-vlm; the DASH stage itself is covered by `UnlimitedOCR2Tests`.
+    func testNonDashSparseConfigRunsAsUnlimitedOCR() async throws {
         let sparseKeys: [String: Any] = [
             "use_sparse_attention": true, "sparse_attention_config": [String: Any](),
         ]
@@ -110,14 +110,10 @@ final class VLMRegistryTests: XCTestCase {
             json[key] = value
             let data = try JSONSerialization.data(withJSONObject: json)
             for modelType in ["unlimited-ocr", "unlimited_ocr"] {
-                do {
-                    _ = try await VLMTypeRegistry.shared.createModel(
-                        configuration: data, modelType: modelType)
-                    XCTFail("\(modelType) with \(key) must not load")
-                } catch {
-                    XCTAssertTrue(
-                        "\(error)".contains("Unlimited-OCR-2 is not supported"), "\(error)")
-                }
+                let model = try await VLMTypeRegistry.shared.createModel(
+                    configuration: data, modelType: modelType)
+                let caches = try XCTUnwrap(model as? UnlimitedOCR).newCache(parameters: nil)
+                XCTAssertTrue(caches.allSatisfy { $0 is RingSlidingKVCache }, key)
             }
         }
 
