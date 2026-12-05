@@ -84,6 +84,7 @@ Currently supported model types are:
 - gemma3
 - smolvlm
 - deepseekocr
+- deepseekocr_2
 - unlimited-ocr / unlimited_ocr
 - muse_glimmer
 - inkling2, inkling2_loop
@@ -130,6 +131,18 @@ let text = try await ChatSession(
 Opt-in IntegrationTesting: `DeepseekOCRIntegrationTests`
 (cached DeepSeek-OCR-5bit, or `TEST_RUNNER_MLX_RUN_DEEPSEEK_OCR_INTEGRATION=1` to download it;
 see `Libraries/IntegrationTestHelpers/README.md`).
+
+Tried DeepSeek-OCR-2 Hub packs:
+
+- `mlx-community/DeepSeek-OCR-2-8bit` (`VLMRegistry.deepseekOCR2_8bit`)
+
+DeepSeek-OCR-2 (`model_type`: `deepseekocr_2`) keeps DeepSeek-OCR's SAM encoder and
+decoder and replaces CLIP with a Qwen2 encoder over the SAM features. It takes the same
+prompts and modes. Its processor, `DeepseekOCRProcessor.ocr2(_:tokenizer:)`, tiles every page
+in 768² tiles (at most 6 by default) and lays the image tokens out as one flat run. The
+pack declares DeepSeek-OCR's processor class, so the loader picks this processor by
+`model_type`. Opt-in IntegrationTesting: `DeepseekOCR2IntegrationTests`, cache-gated on
+the pack.
 
 Tried Unlimited-OCR Hub packs:
 

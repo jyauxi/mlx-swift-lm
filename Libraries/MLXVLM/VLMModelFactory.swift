@@ -112,6 +112,7 @@ public enum VLMTypeRegistry {
         "lfm2-vl": create(LFM2VLConfiguration.self, LFM2VL.init),
         "glm_ocr": create(GlmOcrConfiguration.self, GlmOcr.init),
         "deepseekocr": create(DeepseekOCRConfiguration.self, DeepseekOCR.init),
+        "deepseekocr_2": create(DeepseekOCR2Configuration.self, DeepseekOCR2.init),
         "unlimited_ocr": create(UnlimitedOCRConfiguration.self, UnlimitedOCR.init),
         "unlimited-ocr": create(UnlimitedOCRConfiguration.self, UnlimitedOCR.init),
         "muse_glimmer": create(MuseGlimmerConfiguration.self, MuseGlimmer.init),
@@ -166,6 +167,8 @@ public enum VLMProcessorTypeRegistry {
         "DeepseekOCRProcessor": create(DeepseekOCRProcessorConfiguration.self) {
             DeepseekOCRProcessor($0, tokenizer: $1)
         },
+        "DeepseekOCR2Processor": create(
+            DeepseekOCRProcessorConfiguration.self, DeepseekOCRProcessor.ocr2),
         "DeepseekVLV2Processor": create(DeepseekOCRProcessorConfiguration.self) {
             DeepseekOCRProcessor($0, tokenizer: $1)
         },
@@ -336,6 +339,12 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
         defaultPrompt: "Free OCR."
     )
 
+    /// DeepSeek-OCR-2: DeepSeek-OCR's decoder with a Qwen2 vision encoder; same prompt modes.
+    static public let deepseekOCR2_8bit = ModelConfiguration(
+        id: "mlx-community/DeepSeek-OCR-2-8bit",
+        defaultPrompt: "Free OCR."
+    )
+
     /// Unlimited-OCR (DeepSeek-OCR encoder + decoder with R-SWA attention).
     static public let unlimitedOCR6bit = ModelConfiguration(
         id: "mlx-community/Unlimited-OCR-6bit",
@@ -379,6 +388,7 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
             qwen3_8_27B_4bit,
             qwen3_8_27B_8bit,
             deepseekOCR5bit,
+            deepseekOCR2_8bit,
             unlimitedOCR6bit,
             bonsai2_27B_ternary_2bit,
             museGlimmer30B4bit,

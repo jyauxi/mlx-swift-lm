@@ -1098,3 +1098,111 @@ private final class PromptRecordingTokenizer: Tokenizer, @unchecked Sendable {
             messages: messages, tools: tools, additionalContext: additionalContext)
     }
 }
+
+// MARK: - DeepSeek-OCR-2 tiling (`deepseekocr_2/processing_deepseekocr.py`)
+
+extension DeepseekOCRProcessorTests {
+
+    private func makeOCR2Processor() throws -> DeepseekOCRProcessor {
+        let config = try JSONDecoder().decode(
+            DeepseekOCRProcessorConfiguration.self, from: Data(Self.processorConfigJSON.utf8))
+        return DeepseekOCRProcessor.ocr2(config, tokenizer: DeterministicTokenizer())
+    }
+
+    private func prepareOCR2(
+        width: CGFloat, height: CGFloat, context: [String: any Sendable]? = nil
+    ) async throws -> DeepseekOCRProcessor.PreparedImageInputs {
+        var input = UserInput(
+            prompt: "Free OCR.",
+            images: [.ciImage(makeSolidImage(width: width, height: height, color: .red))])
+        input.additionalContext = context
+        return try await makeOCR2Processor().internalPrepare(input: input)
+    }
+
+    /// The image span is one unbroken run of `tiles · 144 + 256 + 1` image tokens.
+    private func assertFlatImageRun(
+        _ prepared: DeepseekOCRProcessor.PreparedImageInputs, tiles: Int,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        let mask = prepared.imagesSeqMask[0].asArray(Bool.self)
+        let ids = prepared.inputIds[0].asArray(Int32.self)
+        let expected = tiles * 144 + 257
+        XCTAssertEqual(mask.count(where: { $0 }), expected, file: file, line: line)
+        let first = mask.firstIndex(of: true) ?? 0
+        XCTAssertEqual(
+            Array(mask[first ..< first + expected]), Array(repeating: true, count: expected),
+            "image tokens are contiguous: no newline slots", file: file, line: line)
+        XCTAssertEqual(
+            Set(ids[first ..< first + expected]), [999], file: file, line: line)
+    }
+
+    func testOCR2TilesAWidePageAt768AndLaysOutAFlatRun() async throws {
+        let prepared = try await prepareOCR2(width: 800, height: 400)
+
+        XCTAssertEqual(prepared.pixelValues.shape, [1, 3, 1024, 1024])
+        XCTAssertEqual(prepared.localCrops.shape, [2, 3, 768, 768])
+        XCTAssertEqual(prepared.imagesSpatialCrop.map { [$0.w, $0.h] }, [[2, 1]])
+        XCTAssertTrue(prepared.hasLocalCrops)
+        assertFlatImageRun(prepared, tiles: 2)
+    }
+
+    /// DeepSeek-OCR leaves a page of at most 640² untiled; DeepSeek-OCR-2 gives it one tile.
+    func testOCR2GivesASmallPageOneTile() async throws {
+        let prepared = try await prepareOCR2(width: 300, height: 300)
+
+        XCTAssertEqual(prepared.localCrops.shape, [1, 3, 768, 768])
+        XCTAssertEqual(prepared.imagesSpatialCrop.map { [$0.w, $0.h] }, [[1, 1]])
+        XCTAssertTrue(prepared.hasLocalCrops)
+        assertFlatImageRun(prepared, tiles: 1)
+    }
+
+    func testOCR2CapsTilesAtSixUnlessTheCallerNamesACap() async throws {
+        let capped = try await prepareOCR2(width: 100, height: 2000)
+        XCTAssertEqual(capped.imagesSpatialCrop.map { [$0.w, $0.h] }, [[1, 6]])
+        assertFlatImageRun(capped, tiles: 6)
+
+        let callerCap = try await prepareOCR2(
+            width: 100, height: 2000,
+            context: [DeepseekOCRProcessor.maxNumTilesContextKey: 4])
+        XCTAssertEqual(callerCap.imagesSpatialCrop.map { [$0.w, $0.h] }, [[1, 4]])
+        assertFlatImageRun(callerCap, tiles: 4)
+    }
+
+    /// `cropping=False`: the global 1024² view and the separator only.
+    func testOCR2BaseModeHasNoTilesAndTwoHundredFiftySevenTokens() async throws {
+        let prepared = try await prepareOCR2(
+            width: 800, height: 400, context: DeepseekOCRProcessor.modeContext(.base))
+
+        XCTAssertEqual(prepared.pixelValues.shape, [1, 3, 1024, 1024])
+        XCTAssertFalse(prepared.hasLocalCrops)
+        assertFlatImageRun(prepared, tiles: 0)
+    }
+
+    func testOCR2RegistryKeyBuildsTheFlatTilingProcessor() async throws {
+        let processor = try await VLMProcessorTypeRegistry.shared.createModel(
+            configuration: Data(Self.processorConfigJSON.utf8),
+            processorType: "DeepseekOCR2Processor", tokenizer: DeterministicTokenizer())
+        let ocr2 = try XCTUnwrap(processor as? DeepseekOCRProcessor)
+        XCTAssertEqual(ocr2.tiling, .flat)
+        XCTAssertEqual(ocr2.defaultMaxNumTiles, 6)
+        XCTAssertEqual(ocr2.imagePlaceholder, .perImageWithNewline)
+    }
+
+    /// The pack declares DeepSeek-OCR's `DeepseekVLV2Processor`; its model type decides.
+    func testDeepseekOCR2ModelTypeSelectsTheOCR2Processor() throws {
+        let context = VLMProcessorLoadingContext(
+            modelId: "mlx-community/DeepSeek-OCR-2-8bit", modelType: "deepseekocr_2",
+            configurationData: Data())
+        XCTAssertEqual(
+            try VLMProcessorLoadingRegistry.shared.processorType(
+                for: context, declaredProcessorType: "DeepseekVLV2Processor"),
+            "DeepseekOCR2Processor")
+
+        let v1 = VLMProcessorLoadingContext(
+            modelId: "mlx-community/DeepSeek-OCR-4bit", modelType: "deepseekocr",
+            configurationData: Data())
+        XCTAssertNil(
+            try VLMProcessorLoadingRegistry.shared.processorType(
+                for: v1, declaredProcessorType: "DeepseekVLV2Processor"))
+    }
+}

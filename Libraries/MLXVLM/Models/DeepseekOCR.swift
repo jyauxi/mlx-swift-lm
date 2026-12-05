@@ -566,7 +566,8 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
     /// DeepSeek-OCR default gundam tiling cap (`max_num=9`).
     public static let deepseekMaxNumTiles = 9
 
-    /// `UserInput.additionalContext` key overriding the pack's gundam tile cap (Int, at least 2).
+    /// `UserInput.additionalContext` key overriding the pack's gundam tile cap (Int, at least 1;
+    /// DeepSeek-OCR's grid still takes 2 tiles at least).
     public static let maxNumTilesContextKey = "deepseekocr_max_num_tiles"
 
     @_spi(Testing)
@@ -580,6 +581,8 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
         /// ints so the model never reads crop dimensions back from an array.
         public let imagesSpatialCrop: [THW]
         public let mode: Mode
+        /// Whether any page produced local tiles (`localCrops` is a placeholder otherwise).
+        public let hasLocalCrops: Bool
     }
 
     /// `UserInput.additionalContext` / `ChatSession.additionalContext` key for ``Mode``.
@@ -605,11 +608,11 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
     public static func maxNumTiles(
         from additionalContext: [String: any Sendable]?, default fallback: Int = deepseekMaxNumTiles
     ) -> Int {
-        if let value = additionalContext?[maxNumTilesContextKey] as? Int, value >= 2 {
+        if let value = additionalContext?[maxNumTilesContextKey] as? Int, value >= 1 {
             return value
         }
         if let raw = additionalContext?[maxNumTilesContextKey] as? String,
-            let value = Int(raw), value >= 2
+            let value = Int(raw), value >= 1
         {
             return value
         }
@@ -621,10 +624,24 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
     /// Prompt placeholder shape, chosen by the pack.
     let imagePlaceholder: DeepseekOCRMessageGenerator.ImagePlaceholder
     /// Gundam tile cap when the caller names none: 9 for DeepSeek-OCR, 32 for Unlimited-OCR
-    /// (`processing_unlimitedocr.py:175`).
+    /// (`processing_unlimitedocr.py:175`), 6 for DeepSeek-OCR-2.
     let defaultMaxNumTiles: Int
+    /// How a page becomes tiles and image tokens, chosen by the pack.
+    let tiling: Tiling
 
-    /// The DeepSeek-OCR processor. Unlimited-OCR packs use ``unlimited(_:tokenizer:)``.
+    /// How the processor tiles a page and lays out its image tokens.
+    enum Tiling: Sendable {
+        /// DeepSeek-OCR and Unlimited-OCR (`deepseekocr/processing_deepseekocr.py`): 640² tiles,
+        /// 2 or more of them, only for a page larger than one tile; each view's tokens form
+        /// rows with a newline slot, global view first.
+        case lattice
+        /// DeepSeek-OCR-2 (`deepseekocr_2/processing_deepseekocr.py`): 768² tiles, 1 or more,
+        /// on every page in gundam mode; one flat run of `tiles · 144 + 256 + 1` tokens.
+        case flat
+    }
+
+    /// The DeepSeek-OCR processor. Unlimited-OCR packs use ``unlimited(_:tokenizer:)``,
+    /// DeepSeek-OCR-2 packs ``ocr2(_:tokenizer:)``.
     public init(_ config: DeepseekOCRProcessorConfiguration, tokenizer: any Tokenizer) {
         self.init(
             config, tokenizer: tokenizer, imagePlaceholder: .perImageWithNewline,
@@ -633,12 +650,31 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
 
     init(
         _ config: DeepseekOCRProcessorConfiguration, tokenizer: any Tokenizer,
-        imagePlaceholder: DeepseekOCRMessageGenerator.ImagePlaceholder, defaultMaxNumTiles: Int
+        imagePlaceholder: DeepseekOCRMessageGenerator.ImagePlaceholder, defaultMaxNumTiles: Int,
+        tiling: Tiling = .lattice
     ) {
         self.config = config
         self.tokenizer = tokenizer
         self.imagePlaceholder = imagePlaceholder
         self.defaultMaxNumTiles = defaultMaxNumTiles
+        self.tiling = tiling
+    }
+
+    /// DeepSeek-OCR-2's local tile side (`image_size=768`).
+    static let ocr2TileSide = 768
+
+    /// DeepSeek-OCR-2's default tile cap (`max_patches=6`).
+    public static let ocr2MaxNumTiles = 6
+
+    /// The DeepSeek-OCR-2 processor: 768² tiles, 1 to 6 per page, and a flat image-token run
+    /// (mlx-vlm `DeepseekOCR2Processor`). The pack declares `DeepseekVLV2Processor`, as
+    /// DeepSeek-OCR's does, so the loader selects this one by `model_type`.
+    public static func ocr2(
+        _ config: DeepseekOCRProcessorConfiguration, tokenizer: any Tokenizer
+    ) -> DeepseekOCRProcessor {
+        DeepseekOCRProcessor(
+            config, tokenizer: tokenizer, imagePlaceholder: .perImageWithNewline,
+            defaultMaxNumTiles: ocr2MaxNumTiles, tiling: .flat)
     }
 
     private func preprocess(image: CIImage, side: Int) -> MLXArray {
@@ -731,6 +767,15 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
     )
         -> [Int]
     {
+        if tiling == .flat {
+            // Local tiles, then the global view, then the view separator, with no newline
+            // slots (`TOKENS_PER_PATCH`, `TOKENS_PER_GLOBAL`, `TOKENS_VIEW_SEP`).
+            let localQueries = numQueries(for: Self.ocr2TileSide)
+            let baseQueries = numQueries(for: config.baseSize)
+            let tiles = mode == .gundam ? cropWidth * cropHeight : 0
+            let count = tiles * localQueries * localQueries + baseQueries * baseQueries + 1
+            return Array(repeating: imageTokenId(), count: count)
+        }
         switch mode {
         case .gundam:
             // Match Python unlimited_ocr tokenize_with_images placeholder order:
@@ -788,19 +833,22 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
         return bestRatio
     }
 
-    private func dynamicPreprocess(image: CIImage, maxNum: Int = Self.deepseekMaxNumTiles) -> (
+    private func dynamicPreprocess(
+        image: CIImage, maxNum: Int = Self.deepseekMaxNumTiles, minNum: Int = 2,
+        tileSize: Int? = nil
+    ) -> (
         [MLXArray], Int, Int
     ) {
-        let tileSize = config.localImageSize
+        let tileSize = tileSize ?? config.localImageSize
         let width = image.extent.width
         let height = image.extent.height
         let aspectRatio = width / height
-        let cappedMax = max(2, maxNum)
+        let cappedMax = max(minNum, maxNum)
 
         var targetRatios = [(Int, Int)]()
-        for n in 2 ... cappedMax {
+        for n in minNum ... cappedMax {
             for i in 1 ... n {
-                for j in 1 ... n where i * j <= cappedMax && i * j >= 2 {
+                for j in 1 ... n where i * j <= cappedMax && i * j >= minNum {
                     let candidate = (i, j)
                     if !targetRatios.contains(where: { $0.0 == candidate.0 && $0.1 == candidate.1 })
                     {
@@ -855,6 +903,15 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
         maxNumTiles: Int,
         basePadSide: Int
     ) throws -> (pixelValues: MLXArray, localCrops: [MLXArray], cropWidth: Int, cropHeight: Int) {
+        if tiling == .flat {
+            // DeepSeek-OCR-2 pads every global view to `base_size` and, in gundam mode,
+            // always tiles: a page smaller than one tile still gets one 768² tile.
+            let pixelValues = preprocess(image: image, side: config.baseSize)
+            guard mode == .gundam else { return (pixelValues, [], 1, 1) }
+            let (crops, widthTiles, heightTiles) = dynamicPreprocess(
+                image: image, maxNum: maxNumTiles, minNum: 1, tileSize: Self.ocr2TileSide)
+            return (pixelValues, crops, widthTiles, heightTiles)
+        }
         switch mode {
         case .gundam:
             let pixelValues = preprocess(image: image, side: config.baseSize)
@@ -996,7 +1053,8 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
             localCrops: localCrops,
             imagesSeqMask: MLXArray(sequenceMask).reshaped(1, sequenceMask.count),
             imagesSpatialCrop: spatialCrops,
-            mode: mode)
+            mode: mode,
+            hasLocalCrops: !localCropList.isEmpty)
     }
 
     public func prepare(input: UserInput) async throws -> LMInput {
@@ -1013,7 +1071,6 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
 
         let prepared = try await internalPrepare(input: input)
         let mask = ones(like: prepared.inputIds).asType(.int8)
-        let hasLocalCrops = prepared.imagesSpatialCrop.contains { $0.w > 1 || $0.h > 1 }
 
         // `image.frames` carries one tile grid per page (`THW(tiles, tilesHigh, tilesWide)`)
         // and `video.pixels` the gundam local tiles of every page, concatenated in page
@@ -1021,7 +1078,7 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
         return LMInput(
             text: .init(tokens: prepared.inputIds, mask: mask),
             image: .init(pixels: prepared.pixelValues, frames: prepared.imagesSpatialCrop),
-            video: hasLocalCrops ? .init(pixels: prepared.localCrops) : nil)
+            video: prepared.hasLocalCrops ? .init(pixels: prepared.localCrops) : nil)
     }
 }
 
@@ -1122,28 +1179,10 @@ public class DeepseekOCR: Module, VLMModel, KVCacheDimensionProvider {
         } else {
             embeddings = languageModel.embedTokens(tokens)
         }
-        // mlx-vlm's schedule: chunks of exactly `stepSize` (`.balanced` strides too), then the
-        // last prompt position alone. `.unchunked` is one forward.
-        let total = embeddings.dim(1)
-        for case let ring as RingSlidingKVCache in cache {
-            ring.beginPrefill(promptLength: total)
-        }
-        var schedule = prefill
-        if schedule.chunking == .balanced {
-            schedule.chunking = .remainder
-        }
-        let processed = try schedule.forEachChunk(
-            total: total, reserving: 1, defaultStepSize: Self.defaultPrefillStepSize
-        ) { range in
-            _ = languageModel.forward(embeddings[0..., range, 0...], cache: cache)
-            asyncEval(cache)
-        }
-        if processed > 0 {
-            eval(cache)
-        }
         let logits = computeLogits(
-            languageModel.forward(embeddings[0..., processed..., 0...], cache: cache))
-        prefill.progress?(total, total)
+            try DeepseekOCRShared.prefill(
+                embeddings, languageModel: languageModel,
+                cache: cache, prefill: prefill))
         return .logits(LMOutput(logits: logits, state: state ?? .init()))
     }
 
@@ -1185,35 +1224,7 @@ public class DeepseekOCR: Module, VLMModel, KVCacheDimensionProvider {
             newWeights[normalized] = value
         }
 
-        let usesCorrectionBias = (config.textConfiguration.topkMethod ?? "greedy") == "noaux_tc"
-        for layer in 0 ..< config.textConfiguration.numHiddenLayers {
-            let prefix = "model.layers.\(layer)"
-            for proj in ["gate_proj", "down_proj", "up_proj"] {
-                for key in ["weight", "scales", "biases", "bias"] {
-                    let firstKey = "\(prefix).mlp.experts.0.\(proj).\(key)"
-                    guard newWeights[firstKey] != nil else { continue }
-                    let expertCount = config.textConfiguration.nRoutedExperts ?? 1
-                    let stackedExperts = (0 ..< expertCount).compactMap {
-                        newWeights["\(prefix).mlp.experts.\($0).\(proj).\(key)"]
-                    }
-                    guard !stackedExperts.isEmpty else { continue }
-                    newWeights["\(prefix).mlp.switch_mlp.\(proj).\(key)"] = stacked(stackedExperts)
-                }
-            }
-
-            // The gate only owns `e_score_correction_bias` under `noaux_tc` (matching Python).
-            // Backfill zeros for noaux_tc packs that omit it, and drop the key for greedy
-            // packs that ship it — otherwise a strict load trips on an unused key.
-            let gateWeightKey = "\(prefix).mlp.gate.weight"
-            let gateBiasKey = "\(prefix).mlp.gate.e_score_correction_bias"
-            if usesCorrectionBias {
-                if newWeights[gateBiasKey] == nil, let gateWeight = newWeights[gateWeightKey] {
-                    newWeights[gateBiasKey] = zeros([gateWeight.dim(0)])
-                }
-            } else {
-                newWeights[gateBiasKey] = nil
-            }
-        }
+        DeepseekOCRShared.stackExpertsAndGateBias(&newWeights, text: config.textConfiguration)
 
         var result = [String: MLXArray]()
         for (key, value) in newWeights {
@@ -1232,18 +1243,8 @@ public class DeepseekOCR: Module, VLMModel, KVCacheDimensionProvider {
             } else if key.hasPrefix("lm_head.") {
                 newKey = key
             } else if key.hasPrefix("model.sam_model.") {
-                var suffix = String(key.dropFirst("model.sam_model.".count))
-                if suffix.hasPrefix("neck.0.") {
-                    suffix = suffix.replacingOccurrences(of: "neck.0.", with: "neck.conv1.")
-                } else if suffix.hasPrefix("neck.1.") {
-                    suffix = suffix.replacingOccurrences(of: "neck.1.", with: "neck.layer_norm1.")
-                } else if suffix.hasPrefix("neck.2.") {
-                    suffix = suffix.replacingOccurrences(of: "neck.2.", with: "neck.conv2.")
-                } else if suffix.hasPrefix("neck.3.") {
-                    suffix = suffix.replacingOccurrences(of: "neck.3.", with: "neck.layer_norm2.")
-                }
-                suffix = suffix.replacingOccurrences(of: "blocks.", with: "layers.")
-                newKey = "sam_model.\(suffix)"
+                let suffix = String(key.dropFirst("model.sam_model.".count))
+                newKey = "sam_model.\(DeepseekOCRShared.samParameterKey(suffix))"
             } else if key.hasPrefix("model.vision_model.") {
                 // ModuleInfo key is vision_model (property is clipModel).
                 newKey = "vision_model.\(key.dropFirst("model.vision_model.".count))"
@@ -1258,18 +1259,7 @@ public class DeepseekOCR: Module, VLMModel, KVCacheDimensionProvider {
             if finalKey.contains("proj.weight") || finalKey.contains("conv")
                 || finalKey.contains("patch_embed") || finalKey.contains("patch_embedding")
             {
-                // PyTorch Conv2d is [O,I,H,W]; MLX is [O,H,W,I]. Unlimited MLX packs
-                // already ship OHWI — only transpose when the layout still looks OIHW.
-                if value.ndim == 4 {
-                    let channelOrSpatial = value.dim(1)
-                    let spatialA = value.dim(2)
-                    let spatialB = value.dim(3)
-                    let looksLikePyTorchOIHW =
-                        spatialA == spatialB && channelOrSpatial != spatialA
-                    if looksLikePyTorchOIHW {
-                        adjusted = value.transposed(0, 2, 3, 1)
-                    }
-                }
+                adjusted = DeepseekOCRShared.convWeightToOHWI(value)
             }
 
             // HF packs store CLIP position embeddings as `Embedding.weight` [N, D];
@@ -1293,24 +1283,11 @@ public class DeepseekOCR: Module, VLMModel, KVCacheDimensionProvider {
     }
 
     private func nchwToNhwc(_ pixels: MLXArray) -> MLXArray {
-        if pixels.ndim == 4 && pixels.dim(1) <= 4 && pixels.dim(1) < pixels.dim(2) {
-            return pixels.transposed(0, 2, 3, 1)
-        }
-        return pixels
+        DeepseekOCRShared.nchwToNhwc(pixels)
     }
 
     private func computeLogits(_ hiddenStates: MLXArray) -> MLXArray {
-        let logits =
-            if let lmHead {
-                lmHead(hiddenStates)
-            } else {
-                languageModel.embedTokens.asLinear(hiddenStates)
-            }
-        // Emit bf16 logits so greedy argmax ranking matches Python mlx-vlm,
-        // which keeps decode logits in bf16. Float32 accumulation can invent a
-        // spurious ranking among tokens that are exact ties in bf16 (observed:
-        // "4" vs "7" tied in bf16 on a solid-color parity image).
-        return logits.asType(.bfloat16)
+        DeepseekOCRShared.logits(hiddenStates, lmHead: lmHead, languageModel: languageModel)
     }
 
     /// Append per-row `imageNewline` tokens to a [H, W, D] feature map and flatten.
@@ -1391,23 +1368,15 @@ public class DeepseekOCR: Module, VLMModel, KVCacheDimensionProvider {
         projector(fusedVisionFeatures(pixelValues))
     }
 
-    /// Python `get_input_embeddings` (deepseekocr.py) assigns the page features to
-    /// the image-token positions in order: `input_embeds[idx, image_indices] =
-    /// features`. The k-th image token therefore takes feature k, which is indexed
-    /// here by the running count of image tokens so the prefill graph never reads a
-    /// position back from the GPU. Unlike Python's scatter, which raises when the
-    /// counts differ, the clamped index reuses the last feature for surplus image
-    /// tokens and drops surplus features; the counts agree whenever the processor's
-    /// patch / downsample geometry matches the vision tower's, as on the shipped packs.
+    /// Places the image features at the image-token positions; see
+    /// ``DeepseekOCRShared/mergeImageFeatures(textEmbeddings:imageMask:imageFeatures:)``.
     func mergeInputIdsWithImageFeatures(inputIds: MLXArray, imageFeatures: MLXArray)
         -> MLXArray
     {
-        let textEmbeddings = languageModel.embedTokens(inputIds)
-        let imageMask = inputIds .== config.baseConfiguration.imageTokenId
-        let featureIndex = clip(
-            cumsum(imageMask.asType(.int32), axis: 1) - 1, min: 0, max: imageFeatures.dim(1) - 1)
-        let imageEmbeddings = takeAlong(imageFeatures, featureIndex[.ellipsis, .newAxis], axis: 1)
-        return which(imageMask[.ellipsis, .newAxis], imageEmbeddings, textEmbeddings)
+        DeepseekOCRShared.mergeImageFeatures(
+            textEmbeddings: languageModel.embedTokens(inputIds),
+            imageMask: inputIds .== config.baseConfiguration.imageTokenId,
+            imageFeatures: imageFeatures)
     }
 
     @_spi(Testing)
@@ -1645,8 +1614,8 @@ private final class SparseMoE: Module, UnaryLayer {
     }
 }
 
-private final class TextDecoderLayer: Module {
-    @ModuleInfo(key: "self_attn") var selfAttention: TextAttention
+final class TextDecoderLayer: Module {
+    @ModuleInfo(key: "self_attn") private var selfAttention: TextAttention
     @ModuleInfo(key: "input_layernorm") var inputLayerNorm: RMSNorm
     @ModuleInfo(key: "post_attention_layernorm") var postAttentionLayerNorm: RMSNorm
 
@@ -1683,7 +1652,8 @@ private final class TextDecoderLayer: Module {
     }
 }
 
-private final class TextModel: Module {
+/// The DeepSeek-V2 MoE decoder shared by DeepSeek-OCR, Unlimited-OCR and DeepSeek-OCR-2.
+final class TextModel: Module {
     @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
 
     let layers: [TextDecoderLayer]
@@ -1701,6 +1671,7 @@ private final class TextModel: Module {
         self.kvHeads = (0 ..< config.numHiddenLayers).map { _ in config.numKeyValueHeads }
     }
 
+    /// One decode step (or a text-only forward) over `inputIds`.
     func callAsFunction(_ inputIds: MLXArray, cache: [KVCache]?) -> MLXArray {
         forward(embedTokens(inputIds), cache: cache)
     }
@@ -1919,7 +1890,7 @@ private final class VisionLayer: Module {
     }
 }
 
-private final class PatchEmbeddings: Module {
+final class PatchEmbeddings: Module {
     @ModuleInfo(key: "proj") var proj: Conv2d
 
     init(_ config: DeepseekOCRConfiguration.VisionConfiguration) {
@@ -1964,17 +1935,19 @@ private final class VisionNeck: Module {
     }
 }
 
-private final class VisionEncoder: Module {
+/// The SAM ViT-B encoder. DeepSeek-OCR's `net_3` emits 1024 channels; DeepSeek-OCR-2's emits
+/// 896 (mlx-vlm `deepseekocr/sam.py` `final_out_chans`).
+final class VisionEncoder: Module {
     @ModuleInfo(key: "patch_embed") var patchEmbed: PatchEmbeddings
-    @ModuleInfo(key: "layers") var layers: [VisionLayer]
-    @ModuleInfo(key: "neck") var neck: VisionNeck
+    @ModuleInfo(key: "layers") private var layers: [VisionLayer]
+    @ModuleInfo(key: "neck") private var neck: VisionNeck
     @ModuleInfo(key: "net_2") var net2: Conv2d
     @ModuleInfo(key: "net_3") var net3: Conv2d
 
     @ParameterInfo(key: "pos_embed") var posEmbed: MLXArray?
     let patchCount: Int
 
-    init(_ config: DeepseekOCRConfiguration.VisionConfiguration) {
+    init(_ config: DeepseekOCRConfiguration.VisionConfiguration, finalChannels: Int = 1024) {
         self.patchCount = config.imageSize / config.patchSize
         self._patchEmbed.wrappedValue = PatchEmbeddings(config)
         self._layers.wrappedValue = (0 ..< config.numHiddenLayers).map { index in
@@ -1992,7 +1965,7 @@ private final class VisionEncoder: Module {
             bias: false)
         self._net3.wrappedValue = Conv2d(
             inputChannels: 512,
-            outputChannels: 1024,
+            outputChannels: finalChannels,
             kernelSize: IntOrPair(3),
             stride: IntOrPair(2),
             padding: IntOrPair(1),
@@ -2219,5 +2192,139 @@ private final class MultiModalProjector: Module {
 
     func callAsFunction(_ features: MLXArray) -> MLXArray {
         layers(features)
+    }
+}
+
+/// Rules DeepSeek-OCR and DeepSeek-OCR-2 share, so each lives in one place.
+enum DeepseekOCRShared {
+    /// mlx-vlm's prefill schedule: chunks of exactly `stepSize` (`.balanced` strides too),
+    /// then the last prompt position alone; `.unchunked` is one forward. Returns the last
+    /// position's hidden state. Caches that keep prompt state are told the prompt first.
+    static func prefill(
+        _ embeddings: MLXArray, languageModel: TextModel, cache: [KVCache],
+        prefill: PrefillParameters
+    ) throws -> MLXArray {
+        let total = embeddings.dim(1)
+        for case let ring as RingSlidingKVCache in cache {
+            ring.beginPrefill(promptLength: total)
+        }
+        var schedule = prefill
+        if schedule.chunking == .balanced {
+            schedule.chunking = .remainder
+        }
+        let processed = try schedule.forEachChunk(
+            total: total, reserving: 1, defaultStepSize: DeepseekOCR.defaultPrefillStepSize
+        ) { range in
+            _ = languageModel.forward(embeddings[0..., range, 0...], cache: cache)
+            asyncEval(cache)
+        }
+        if processed > 0 {
+            eval(cache)
+        }
+        let hidden = languageModel.forward(embeddings[0..., processed..., 0...], cache: cache)
+        prefill.progress?(total, total)
+        return hidden
+    }
+
+    /// Processor / MediaProcessing emit NCHW `[B, C, H, W]`; MLX `Conv2d` wants NHWC.
+    static func nchwToNhwc(_ pixels: MLXArray) -> MLXArray {
+        if pixels.ndim == 4 && pixels.dim(1) <= 4 && pixels.dim(1) < pixels.dim(2) {
+            return pixels.transposed(0, 2, 3, 1)
+        }
+        return pixels
+    }
+
+    /// Emit bf16 logits so greedy argmax ranking matches Python mlx-vlm, which keeps decode
+    /// logits in bf16. Float32 accumulation can invent a spurious ranking among tokens that
+    /// are exact ties in bf16 (observed: "4" vs "7" tied in bf16 on a solid-color parity
+    /// image).
+    static func logits(_ hiddenStates: MLXArray, lmHead: Linear?, languageModel: TextModel)
+        -> MLXArray
+    {
+        let logits =
+            if let lmHead {
+                lmHead(hiddenStates)
+            } else {
+                languageModel.embedTokens.asLinear(hiddenStates)
+            }
+        return logits.asType(.bfloat16)
+    }
+
+    /// Python `get_input_embeddings` assigns the page features to the image-token positions
+    /// in order: `input_embeds[idx, image_indices] = features`. The k-th image token
+    /// therefore takes feature k, which is indexed here by the running count of image tokens
+    /// so the prefill graph never reads a position back from the GPU. Unlike Python's
+    /// scatter, which raises when the counts differ, the clamped index reuses the last
+    /// feature for surplus image tokens and drops surplus features; the counts agree whenever
+    /// the processor's geometry matches the vision tower's, as on the shipped packs.
+    static func mergeImageFeatures(
+        textEmbeddings: MLXArray, imageMask: MLXArray, imageFeatures: MLXArray
+    ) -> MLXArray {
+        let featureIndex = clip(
+            cumsum(imageMask.asType(.int32), axis: 1) - 1, min: 0, max: imageFeatures.dim(1) - 1)
+        let imageEmbeddings = takeAlong(imageFeatures, featureIndex[.ellipsis, .newAxis], axis: 1)
+        return which(imageMask[.ellipsis, .newAxis], imageEmbeddings, textEmbeddings)
+    }
+
+    /// Stacks per-expert MoE tensors under `model.layers.N.mlp` into `switch_mlp`, and
+    /// settles the gate's `e_score_correction_bias`: the gate only owns it under `noaux_tc`
+    /// (matching Python), so it is backfilled with zeros for noaux_tc packs that omit it and
+    /// dropped for greedy packs that ship it; otherwise a strict load trips on an unused key.
+    static func stackExpertsAndGateBias(
+        _ weights: inout [String: MLXArray], text: DeepseekOCRConfiguration.TextConfiguration
+    ) {
+        let usesCorrectionBias = (text.topkMethod ?? "greedy") == "noaux_tc"
+        for layer in 0 ..< text.numHiddenLayers {
+            let prefix = "model.layers.\(layer)"
+            for proj in ["gate_proj", "down_proj", "up_proj"] {
+                for key in ["weight", "scales", "biases", "bias"] {
+                    let firstKey = "\(prefix).mlp.experts.0.\(proj).\(key)"
+                    guard weights[firstKey] != nil else { continue }
+                    let expertCount = text.nRoutedExperts ?? 1
+                    let stackedExperts = (0 ..< expertCount).compactMap {
+                        weights["\(prefix).mlp.experts.\($0).\(proj).\(key)"]
+                    }
+                    guard !stackedExperts.isEmpty else { continue }
+                    weights["\(prefix).mlp.switch_mlp.\(proj).\(key)"] = stacked(stackedExperts)
+                }
+            }
+
+            let gateWeightKey = "\(prefix).mlp.gate.weight"
+            let gateBiasKey = "\(prefix).mlp.gate.e_score_correction_bias"
+            if usesCorrectionBias {
+                if weights[gateBiasKey] == nil, let gateWeight = weights[gateWeightKey] {
+                    weights[gateBiasKey] = zeros([gateWeight.dim(0)])
+                }
+            } else {
+                weights[gateBiasKey] = nil
+            }
+        }
+    }
+
+    /// Maps a checkpoint key below `sam_model.` onto the ``VisionEncoder`` module tree:
+    /// the `neck.N` Sequential slots get names and `blocks` become `layers`.
+    static func samParameterKey(_ checkpointSuffix: String) -> String {
+        var suffix = checkpointSuffix
+        if suffix.hasPrefix("neck.0.") {
+            suffix = suffix.replacingOccurrences(of: "neck.0.", with: "neck.conv1.")
+        } else if suffix.hasPrefix("neck.1.") {
+            suffix = suffix.replacingOccurrences(of: "neck.1.", with: "neck.layer_norm1.")
+        } else if suffix.hasPrefix("neck.2.") {
+            suffix = suffix.replacingOccurrences(of: "neck.2.", with: "neck.conv2.")
+        } else if suffix.hasPrefix("neck.3.") {
+            suffix = suffix.replacingOccurrences(of: "neck.3.", with: "neck.layer_norm2.")
+        }
+        return suffix.replacingOccurrences(of: "blocks.", with: "layers.")
+    }
+
+    /// PyTorch Conv2d is `[O, I, H, W]`; MLX is `[O, H, W, I]`. MLX packs already ship OHWI,
+    /// so this transposes only a 4-D weight whose layout still looks OIHW.
+    static func convWeightToOHWI(_ value: MLXArray) -> MLXArray {
+        guard value.ndim == 4 else { return value }
+        let channelOrSpatial = value.dim(1)
+        let spatialA = value.dim(2)
+        let spatialB = value.dim(3)
+        let looksLikePyTorchOIHW = spatialA == spatialB && channelOrSpatial != spatialA
+        return looksLikePyTorchOIHW ? value.transposed(0, 2, 3, 1) : value
     }
 }
