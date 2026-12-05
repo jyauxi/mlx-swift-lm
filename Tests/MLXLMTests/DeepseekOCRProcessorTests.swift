@@ -1206,3 +1206,103 @@ extension DeepseekOCRProcessorTests {
                 for: v1, declaredProcessorType: "DeepseekVLV2Processor"))
     }
 }
+
+// MARK: - Unlimited-OCR-2 page layout (`processing_unlimitedocr.py`, `page_layout=True`)
+
+extension DeepseekOCRProcessorTests {
+
+    private func makeUnlimited2Processor(
+        tokenizer: any Tokenizer = DeterministicTokenizer(), json: String? = nil
+    ) throws -> DeepseekOCRProcessor {
+        let config = try JSONDecoder().decode(
+            UnlimitedOCRProcessorConfiguration.self,
+            from: Data((json ?? Self.processorConfigJSON).utf8))
+        return DeepseekOCRProcessor.unlimited2(config, tokenizer: tokenizer)
+    }
+
+    /// `page_prompt`: one `<PAGE>` marker before every page image, counted over the whole
+    /// conversation as Python's single rewrite of the prompt does.
+    func testUnlimited2PagePromptMarksEveryPage() throws {
+        let processor = try makeUnlimited2Processor()
+        func rewrite(_ contents: [String], images: Int) -> [String] {
+            processor.pagePrompt(
+                contents.map { ["role": "user", "content": $0] }, imageCount: images
+            ).map { $0["content"] as! String }
+        }
+        XCTAssertEqual(
+            rewrite(["<image>document parsing."], images: 2),
+            ["<PAGE><image><PAGE><image>document parsing."])
+        XCTAssertEqual(
+            rewrite(["document parsing."], images: 2),
+            ["<PAGE><image><PAGE><image>document parsing."])
+        XCTAssertEqual(rewrite(["a<image>b<image>c"], images: 2), ["a<PAGE><image>b<PAGE><image>c"])
+        XCTAssertEqual(
+            rewrite(["<PAGE><image>x"], images: 1), ["<PAGE><image>x"],
+            "a prompt that already carries markers is kept")
+        // A system message, then the turn with the image: only the placeholder is rewritten.
+        XCTAssertEqual(
+            rewrite(["Be exact.", "<image>Multi page parsing."], images: 1),
+            ["Be exact.", "<PAGE><image>Multi page parsing."])
+        // A follow-up turn without an image keeps its text.
+        XCTAssertEqual(
+            rewrite(["<image>Multi page parsing.", "ok", "And the title?"], images: 1),
+            ["<PAGE><image>Multi page parsing.", "ok", "And the title?"])
+        XCTAssertEqual(
+            try makeUnlimitedProcessor().pagePrompt(
+                [["role": "user", "content": "<image>x"]], imageCount: 1
+            ).map { $0["content"] as! String }, ["<image>x"], "Unlimited-OCR has no page layout")
+    }
+
+    func testUnlimited2RendersThePageMarkerThroughTheChatTemplate() async throws {
+        let spy = PromptRecordingTokenizer()
+        _ = try await makeUnlimited2Processor(tokenizer: spy).internalPrepare(
+            input: UserInput(
+                prompt: "document parsing.",
+                images: [.ciImage(makeSolidImage(width: 64, height: 64, color: .white))]))
+        XCTAssertEqual(spy.renderedContents, ["<PAGE><image>document parsing."])
+    }
+
+    /// The page layout caps gundam tiles at 16 and pads a single base-mode page to 1024².
+    func testUnlimited2CapsTilesAtSixteenAndPadsBaseModeTo1024() async throws {
+        let processor = try makeUnlimited2Processor()
+        XCTAssertEqual(processor.defaultMaxNumTiles, 16)
+        XCTAssertTrue(processor.pageLayout)
+        var input = UserInput(
+            prompt: "document parsing.",
+            images: [.ciImage(makeSolidImage(width: 800, height: 400, color: .red))])
+        input.additionalContext = DeepseekOCRProcessor.modeContext(.base)
+        let prepared = try await processor.internalPrepare(input: input)
+        XCTAssertEqual(prepared.pixelValues.shape, [1, 3, 1024, 1024])
+        let unlimited = try await makeUnlimitedProcessor().internalPrepare(input: input)
+        XCTAssertEqual(unlimited.pixelValues.shape, [1, 3, 640, 640])
+    }
+
+    /// A pack's own `page_layout` and `max_crops` win over the defaults, under either key.
+    func testPackProcessorConfigSetsPageLayoutAndTileCap() async throws {
+        let json = Self.processorConfigJSON.replacingOccurrences(
+            of: "\"patch_size\": 16,",
+            with: "\"patch_size\": 16, \"page_layout\": true, \"max_crops\": 12,")
+        for key in ["UnlimitedOCRProcessor", "UnlimitedOCR2Processor"] {
+            let created = try await VLMProcessorTypeRegistry.shared.createModel(
+                configuration: Data(json.utf8), processorType: key,
+                tokenizer: DeterministicTokenizer())
+            let processor = try XCTUnwrap(created as? DeepseekOCRProcessor)
+            XCTAssertTrue(processor.pageLayout, key)
+            XCTAssertEqual(processor.defaultMaxNumTiles, 12, key)
+        }
+    }
+
+    /// Unlimited-OCR-2 shares Unlimited-OCR's `model_type`; its DASH config picks the processor.
+    func testDashConfigSelectsTheUnlimitedOCR2Processor() throws {
+        func processorType(_ config: String) throws -> String? {
+            try VLMProcessorLoadingRegistry.shared.processorType(
+                for: VLMProcessorLoadingContext(
+                    modelId: "x", modelType: "unlimited-ocr", configurationData: Data(config.utf8)),
+                declaredProcessorType: "UnlimitedOCRProcessor")
+        }
+        XCTAssertEqual(
+            try processorType(#"{"sparse_attention_config": {"training_stage": "dash"}}"#),
+            "UnlimitedOCR2Processor")
+        XCTAssertEqual(try processorType("{}"), "UnlimitedOCRProcessor")
+    }
+}

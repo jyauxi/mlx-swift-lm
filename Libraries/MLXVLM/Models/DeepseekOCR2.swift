@@ -385,7 +385,7 @@ public class DeepseekOCR2: Module, VLMModel, KVCacheDimensionProvider {
         }
         let logits = DeepseekOCRShared.logits(
             try DeepseekOCRShared.prefill(
-                embeddings, languageModel: languageModel,
+                embeddings, tokens: tokens, languageModel: languageModel,
                 cache: cache, prefill: prefill),
             lmHead: lmHead, languageModel: languageModel)
         return .logits(LMOutput(logits: logits, state: state ?? .init()))

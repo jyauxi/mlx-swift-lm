@@ -105,6 +105,30 @@ public struct DeepseekOCRConfiguration: Decodable, Sendable {
         public let slidingWindowSize: Int?
         /// Alternate HF key `sliding_window` (same semantics when size is absent).
         public let slidingWindow: Int?
+        /// `rope_scaling`; only Unlimited-OCR-2's 1-D RoPE fallback reads it (YaRN).
+        let ropeScaling: RopeScaling?
+
+        struct RopeScaling: Decodable, Sendable {
+            let type: String?
+            let ropeType: String?
+            let factor: Double
+            let originalMaxPositionEmbeddings: Int?
+            let betaFast: Double?
+            let betaSlow: Double?
+            let attentionFactor: Double?
+
+            var isYarn: Bool { (ropeType ?? type) == "yarn" }
+
+            enum CodingKeys: String, CodingKey {
+                case type
+                case ropeType = "rope_type"
+                case factor
+                case originalMaxPositionEmbeddings = "original_max_position_embeddings"
+                case betaFast = "beta_fast"
+                case betaSlow = "beta_slow"
+                case attentionFactor = "attention_factor"
+            }
+        }
 
         enum CodingKeys: String, CodingKey {
             case vocabSize = "vocab_size"
@@ -131,6 +155,7 @@ public struct DeepseekOCRConfiguration: Decodable, Sendable {
             case topkMethod = "topk_method"
             case slidingWindowSize = "sliding_window_size"
             case slidingWindow = "sliding_window"
+            case ropeScaling = "rope_scaling"
         }
 
         public init(from decoder: any Decoder) throws {
@@ -175,6 +200,8 @@ public struct DeepseekOCRConfiguration: Decodable, Sendable {
             self.slidingWindowSize = try container.decodeIfPresent(
                 Int.self, forKey: .slidingWindowSize)
             self.slidingWindow = try container.decodeIfPresent(Int.self, forKey: .slidingWindow)
+            self.ropeScaling = try? container.decodeIfPresent(
+                RopeScaling.self, forKey: .ropeScaling)
         }
     }
 
@@ -197,6 +224,9 @@ public struct DeepseekOCRConfiguration: Decodable, Sendable {
     /// Top-level HF `sliding_window_size` / `sliding_window` (Unlimited-OCR packs).
     private let _topLevelSlidingWindowSize: Int?
     private let _topLevelSlidingWindow: Int?
+    /// Unlimited-OCR-2's DASH sparse attention, when the pack's `sparse_attention_config`
+    /// turns it on (`dash.py` `is_dash_config`).
+    let dash: DashParams?
 
     /// Resolved R-SWA window: language/text config first, then top-level keys.
     /// Matches Python `LanguageModel.make_cache` (`sliding_window_size or sliding_window`),
@@ -219,22 +249,20 @@ public struct DeepseekOCRConfiguration: Decodable, Sendable {
         case _imageSeqLength = "image_seq_length"
         case _topLevelSlidingWindowSize = "sliding_window_size"
         case _topLevelSlidingWindow = "sliding_window"
-        case useSparseAttention = "use_sparse_attention"
         case sparseAttentionConfig = "sparse_attention_config"
     }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        // Unlimited-OCR-2 keeps `model_type: unlimited-ocr` but adds sparse attention, which
-        // this port does not build.
+        // Unlimited-OCR-2 keeps `model_type: unlimited-ocr` and adds sparse attention. The
+        // text section's `sparse_attention_config` wins over the top-level one (`config.py`).
         let sections = try [CodingKeys.textConfiguration, .languageConfiguration]
             .filter { try container.contains($0) && !container.decodeNil(forKey: $0) }
             .map { try container.nestedContainer(keyedBy: CodingKeys.self, forKey: $0) }
-        if ([container] + sections).contains(where: {
-            $0.contains(.useSparseAttention) || $0.contains(.sparseAttentionConfig)
-        }) {
-            throw DecodingError.dataCorrupted(
-                .init(codingPath: [], debugDescription: "Unlimited-OCR-2 is not supported."))
+        var sparse: DashConfiguration?
+        for section in sections + [container] where sparse == nil {
+            sparse = try section.decodeIfPresent(
+                DashConfiguration.self, forKey: .sparseAttentionConfig)
         }
         self.visionConfiguration = try container.decode(
             VisionConfiguration.self, forKey: .visionConfiguration)
@@ -252,6 +280,13 @@ public struct DeepseekOCRConfiguration: Decodable, Sendable {
             Int.self, forKey: ._topLevelSlidingWindowSize)
         self._topLevelSlidingWindow = try container.decodeIfPresent(
             Int.self, forKey: ._topLevelSlidingWindow)
+        if let sparse, sparse.isDash {
+            self.dash = try DashParams(
+                sparse, numLayers: textConfiguration.numHiddenLayers,
+                headDim: textConfiguration.hiddenSize / textConfiguration.numAttentionHeads)
+        } else {
+            self.dash = nil
+        }
     }
 }
 
@@ -298,6 +333,9 @@ public struct DeepseekOCRProcessorConfiguration: Decodable, Sendable {
     public let imageToken: String
     public let size: Size
     private let _imageSeqLength: Int?
+    /// Unlimited-OCR-2 packs declare their page layout and tile cap here.
+    let pageLayout: Bool?
+    let maxCrops: Int?
 
     public var imageSeqLength: Int { _imageSeqLength ?? 576 }
     public var baseSize: Int { candidateResolutions.first?.width ?? size.longestEdge }
@@ -318,6 +356,8 @@ public struct DeepseekOCRProcessorConfiguration: Decodable, Sendable {
         case imageToken = "image_token"
         case size
         case _imageSeqLength = "image_seq_length"
+        case pageLayout = "page_layout"
+        case maxCrops = "max_crops"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -336,6 +376,8 @@ public struct DeepseekOCRProcessorConfiguration: Decodable, Sendable {
             try container.decodeIfPresent(String.self, forKey: .imageToken) ?? "<image>"
         self.size = try container.decodeIfPresent(Size.self, forKey: .size) ?? Size()
         self._imageSeqLength = try container.decodeIfPresent(Int.self, forKey: ._imageSeqLength)
+        self.pageLayout = try container.decodeIfPresent(Bool.self, forKey: .pageLayout)
+        self.maxCrops = try container.decodeIfPresent(Int.self, forKey: .maxCrops)
     }
 
     public init() {
@@ -347,6 +389,8 @@ public struct DeepseekOCRProcessorConfiguration: Decodable, Sendable {
         self.imageToken = "<image>"
         self.size = Size()
         self._imageSeqLength = nil
+        self.pageLayout = nil
+        self.maxCrops = nil
     }
 }
 
@@ -628,6 +672,9 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
     let defaultMaxNumTiles: Int
     /// How a page becomes tiles and image tokens, chosen by the pack.
     let tiling: Tiling
+    /// Unlimited-OCR-2's page layout (`processing_unlimitedocr.py` `page_layout`): a `<PAGE>`
+    /// marker before every page image, and base mode pads every page to `base_size`.
+    let pageLayout: Bool
 
     /// How the processor tiles a page and lays out its image tokens.
     enum Tiling: Sendable {
@@ -651,13 +698,49 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
     init(
         _ config: DeepseekOCRProcessorConfiguration, tokenizer: any Tokenizer,
         imagePlaceholder: DeepseekOCRMessageGenerator.ImagePlaceholder, defaultMaxNumTiles: Int,
-        tiling: Tiling = .lattice
+        tiling: Tiling = .lattice, pageLayout: Bool = false
     ) {
         self.config = config
         self.tokenizer = tokenizer
         self.imagePlaceholder = imagePlaceholder
         self.defaultMaxNumTiles = defaultMaxNumTiles
         self.tiling = tiling
+        self.pageLayout = pageLayout
+    }
+
+    /// Unlimited-OCR-2's page marker.
+    static let pageMarker = "<PAGE>"
+
+    /// `page_prompt`: rewrites the conversation into the trained `<PAGE><image>…` layout. Like
+    /// Python, which rewrites the whole prompt once, it counts placeholders across messages.
+    func pagePrompt(_ messages: [Message], imageCount: Int) -> [Message] {
+        let contents = messages.map { $0["content"] as? String }
+        guard pageLayout, imageCount > 0,
+            !contents.contains(where: { $0?.contains(Self.pageMarker) == true })
+        else { return messages }
+        let marked = Self.pageMarker + config.imageToken
+        let placeholders = contents.reduce(0) {
+            $0 + (($1?.components(separatedBy: config.imageToken).count ?? 1) - 1)
+        }
+        var result = messages
+        for (index, content) in contents.enumerated() {
+            guard let content else { continue }
+            switch placeholders {
+            case 0:
+                // Python prefixes the markers to the prompt, so to its first content.
+                result[index]["content"] = String(repeating: marked, count: imageCount) + content
+                return result
+            case 1 where content.contains(config.imageToken):
+                result[index]["content"] = content.replacingOccurrences(
+                    of: config.imageToken, with: String(repeating: marked, count: imageCount))
+                return result
+            case 1: continue
+            default:
+                result[index]["content"] = content.replacingOccurrences(
+                    of: config.imageToken, with: marked)
+            }
+        }
+        return result
     }
 
     /// DeepSeek-OCR-2's local tile side (`image_size=768`).
@@ -934,9 +1017,10 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
     }
 
     private func chatTemplateTokens(for input: UserInput) throws -> [Int] {
-        let messages = DeepseekOCRMessageGenerator(
-            imageToken: config.imageToken, imagePlaceholder: imagePlaceholder
-        ).generate(from: input)
+        let messages = pagePrompt(
+            DeepseekOCRMessageGenerator(
+                imageToken: config.imageToken, imagePlaceholder: imagePlaceholder
+            ).generate(from: input), imageCount: input.images.count)
         var promptTokens = try tokenizer.applyChatTemplate(
             messages: messages,
             tools: input.tools,
@@ -979,7 +1063,7 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
         // Single-page DeepSeek `MODE=base` stays 640², matching the Python
         // reference — widening it here would change single-page output.
         let basePadSide =
-            (mode == .base && input.images.count > 1)
+            (mode == .base && (input.images.count > 1 || pageLayout))
             ? config.baseSize
             : config.localImageSize
         let imageToken = imageTokenId()
@@ -1107,7 +1191,7 @@ public class DeepseekOCR: Module, VLMModel, KVCacheDimensionProvider {
         self._samModel.wrappedValue = VisionEncoder(config.visionConfiguration)
         self._clipModel.wrappedValue = ClipVisionModel()
         self._projector.wrappedValue = MultiModalProjector(config)
-        self._languageModel.wrappedValue = TextModel(config.textConfiguration)
+        self._languageModel.wrappedValue = TextModel(config.textConfiguration, dash: config.dash)
         if !config.textConfiguration.tieWordEmbeddings {
             self._lmHead.wrappedValue = Linear(
                 config.textConfiguration.hiddenSize,
@@ -1146,6 +1230,11 @@ public class DeepseekOCR: Module, VLMModel, KVCacheDimensionProvider {
         -> [KVCache]
     {
         let layers = 0 ..< kvHeads.count
+        if let dash = languageModel.dash {
+            // DASH keeps the whole prompt and bounds attention by routing, not by a window.
+            _ = try parameters?.effectiveKVCacheCapacity()
+            return dash.makeCaches(layers: layers.count)
+        }
         guard let slidingWindowSize else {
             return try layers.map { _ in try makeAttentionKVCache(parameters: parameters) }
         }
@@ -1164,6 +1253,9 @@ public class DeepseekOCR: Module, VLMModel, KVCacheDimensionProvider {
     ) throws -> PrepareResult {
         var tokens = input.text.tokens
         if tokens.ndim == 1 { tokens = tokens.expandedDimensions(axis: 0) }
+        if languageModel.dash != nil, tokens.dim(0) != 1 {
+            throw VLMError.processing("Unlimited-OCR-2 DASH attention supports batch size 1")
+        }
         let pixels = input.image?.pixels.asType(samModel.patchEmbed.proj.weight.dtype)
         let embeddings: MLXArray
         if let pixels {
@@ -1181,7 +1273,7 @@ public class DeepseekOCR: Module, VLMModel, KVCacheDimensionProvider {
         }
         let logits = computeLogits(
             try DeepseekOCRShared.prefill(
-                embeddings, languageModel: languageModel,
+                embeddings, tokens: tokens, languageModel: languageModel,
                 cache: cache, prefill: prefill))
         return .logits(LMOutput(logits: logits, state: state ?? .init()))
     }
@@ -1202,6 +1294,8 @@ public class DeepseekOCR: Module, VLMModel, KVCacheDimensionProvider {
         // ship the `view_seperator` typo) → the root parameters.
         var newWeights = [String: MLXArray]()
         for (key, value) in weights {
+            // DASH inference does not use the warm-up stage's lightning indexer.
+            if config.dash != nil, key.contains(".self_attn.indexer.") { continue }
             var normalized = key
             if normalized.hasPrefix("language_model.model.") {
                 normalized =
@@ -1423,7 +1517,8 @@ public class DeepseekOCR: Module, VLMModel, KVCacheDimensionProvider {
     }
 }
 
-private final class TextAttention: Module {
+/// The decoder's attention; Unlimited-OCR-2's ``DashAttention`` overrides it.
+class TextAttention: Module {
     let config: DeepseekOCRConfiguration.TextConfiguration
     let numHeads: Int
     let numKVHeads: Int
@@ -1451,8 +1546,10 @@ private final class TextAttention: Module {
             dimensions: headDim, traditional: false, base: config.ropeTheta, scale: 1.0)
     }
 
+    /// `context` is DASH's per-forward input; dense attention ignores it.
     func callAsFunction(
         _ x: MLXArray,
+        context: DashContext?,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
         cache: KVCache?
     ) -> MLXArray {
@@ -1621,8 +1718,13 @@ final class TextDecoderLayer: Module {
 
     let mlp: UnaryLayer
 
-    init(_ config: DeepseekOCRConfiguration.TextConfiguration, layerIndex: Int) {
-        self._selfAttention.wrappedValue = TextAttention(config)
+    init(
+        _ config: DeepseekOCRConfiguration.TextConfiguration, layerIndex: Int,
+        dash: DashParams? = nil
+    ) {
+        self._selfAttention.wrappedValue =
+            dash.map { DashAttention(config, layer: layerIndex, params: $0) }
+            ?? TextAttention(config)
         self._inputLayerNorm.wrappedValue = RMSNorm(
             dimensions: config.hiddenSize, eps: config.rmsNormEps)
         self._postAttentionLayerNorm.wrappedValue = RMSNorm(
@@ -1643,10 +1745,12 @@ final class TextDecoderLayer: Module {
 
     func callAsFunction(
         _ x: MLXArray,
+        context: DashContext?,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
         cache: KVCache?
     ) -> MLXArray {
-        let attentionOut = selfAttention(inputLayerNorm(x), mask: mask, cache: cache)
+        let attentionOut = selfAttention(
+            inputLayerNorm(x), context: context, mask: mask, cache: cache)
         let hidden = x + attentionOut
         return hidden + mlp(postAttentionLayerNorm(hidden))
     }
@@ -1659,28 +1763,50 @@ final class TextModel: Module {
     let layers: [TextDecoderLayer]
     let norm: RMSNorm
     let kvHeads: [Int]
+    /// Unlimited-OCR-2's DASH context builder; nil for dense attention.
+    let dash: DashDecoder?
 
-    init(_ config: DeepseekOCRConfiguration.TextConfiguration) {
+    init(_ config: DeepseekOCRConfiguration.TextConfiguration, dash: DashParams? = nil) {
         self._embedTokens.wrappedValue = Embedding(
             embeddingCount: config.vocabSize,
             dimensions: config.hiddenSize)
         self.layers = (0 ..< config.numHiddenLayers).map {
-            TextDecoderLayer(config, layerIndex: $0)
+            TextDecoderLayer(config, layerIndex: $0, dash: dash)
         }
+        self.dash = dash.map { DashDecoder(params: $0, text: config) }
         self.norm = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
         self.kvHeads = (0 ..< config.numHiddenLayers).map { _ in config.numKeyValueHeads }
     }
 
     /// One decode step (or a text-only forward) over `inputIds`.
     func callAsFunction(_ inputIds: MLXArray, cache: [KVCache]?) -> MLXArray {
-        forward(embedTokens(inputIds), cache: cache)
+        forward(embedTokens(inputIds), tokens: inputIds, cache: cache, prompt: false)
     }
 
-    func forward(_ hidden: MLXArray, cache: [KVCache]?) -> MLXArray {
+    /// - Parameters:
+    ///   - tokens: the ids behind `hidden`, which DASH needs (`nil` only without DASH).
+    ///   - prompt: whether `hidden` is a prompt (from `prepare`) rather than a decoded token.
+    func forward(
+        _ hidden: MLXArray, tokens: MLXArray? = nil, cache: [KVCache]?, prompt: Bool = true
+    ) -> MLXArray {
         var hidden = hidden
-        let mask = createAttentionMask(h: hidden, cache: cache?.first)
+        guard let dash else {
+            let mask = createAttentionMask(h: hidden, cache: cache?.first)
+            for (index, layer) in layers.enumerated() {
+                hidden = layer(hidden, context: nil, mask: mask, cache: cache?[index])
+            }
+            return norm(hidden)
+        }
+        // Without caches, DASH runs on fresh ones, as mlx-vlm's `make_cache` does.
+        let caches = (cache ?? dash.makeCaches(layers: layers.count)).map { $0 as? DashKVCache }
+        guard let first = caches.first ?? nil, let tokens, caches.allSatisfy({ $0 != nil }) else {
+            fatalError("Unlimited-OCR-2 needs the DashKVCaches from newCache(parameters:)")
+        }
+        let context = dash.context(
+            cache: first, tokens: tokens, length: hidden.dim(1), dtype: hidden.dtype,
+            prompt: prompt)
         for (index, layer) in layers.enumerated() {
-            hidden = layer(hidden, mask: mask, cache: cache?[index])
+            hidden = layer(hidden, context: context, mask: .none, cache: caches[index])
         }
         return norm(hidden)
     }
@@ -2201,13 +2327,14 @@ enum DeepseekOCRShared {
     /// then the last prompt position alone; `.unchunked` is one forward. Returns the last
     /// position's hidden state. Caches that keep prompt state are told the prompt first.
     static func prefill(
-        _ embeddings: MLXArray, languageModel: TextModel, cache: [KVCache],
+        _ embeddings: MLXArray, tokens: MLXArray, languageModel: TextModel, cache: [KVCache],
         prefill: PrefillParameters
     ) throws -> MLXArray {
         let total = embeddings.dim(1)
         for case let ring as RingSlidingKVCache in cache {
             ring.beginPrefill(promptLength: total)
         }
+        languageModel.dash?.beginPrompt(cache: cache.first, tokens: tokens)
         var schedule = prefill
         if schedule.chunking == .balanced {
             schedule.chunking = .remainder
@@ -2215,13 +2342,16 @@ enum DeepseekOCRShared {
         let processed = try schedule.forEachChunk(
             total: total, reserving: 1, defaultStepSize: DeepseekOCR.defaultPrefillStepSize
         ) { range in
-            _ = languageModel.forward(embeddings[0..., range, 0...], cache: cache)
+            _ = languageModel.forward(
+                embeddings[0..., range, 0...], tokens: tokens[0..., range], cache: cache)
             asyncEval(cache)
         }
         if processed > 0 {
             eval(cache)
         }
-        let hidden = languageModel.forward(embeddings[0..., processed..., 0...], cache: cache)
+        let hidden = languageModel.forward(
+            embeddings[0..., processed..., 0...], tokens: tokens[0..., processed...],
+            cache: cache)
         prefill.progress?(total, total)
         return hidden
     }

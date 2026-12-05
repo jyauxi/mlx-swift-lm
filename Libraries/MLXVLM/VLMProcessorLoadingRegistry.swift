@@ -80,6 +80,8 @@ public final class VLMProcessorLoadingRegistry: @unchecked Sendable {
             "unlimited_ocr": "UnlimitedOCRProcessor",
             "diffusion_gemma": "DiffusionGemma4Processor",
         ]),
+        // Checked before the model-type map: Unlimited-OCR-2 shares Unlimited-OCR's type.
+        UnlimitedOCR2ProcessorResolver(),
     ])
 
     private let lock = NSLock()

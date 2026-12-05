@@ -174,6 +174,8 @@ public enum VLMProcessorTypeRegistry {
         },
         "UnlimitedOCRProcessor": create(
             UnlimitedOCRProcessorConfiguration.self, DeepseekOCRProcessor.unlimited),
+        "UnlimitedOCR2Processor": create(
+            UnlimitedOCRProcessorConfiguration.self, DeepseekOCRProcessor.unlimited2),
         "MuseGlimmerProcessor": create(
             MuseGlimmerProcessorConfiguration.self, MuseGlimmerProcessor.init),
         "Inkling2Processor": create(
@@ -351,6 +353,13 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
         defaultPrompt: "document parsing."
     )
 
+    /// Unlimited-OCR-2: Unlimited-OCR's encoder with page2d RoPE and DASH sparse attention.
+    /// Its pack card's prompt is `"Multi page parsing."` for one page or many.
+    static public let unlimitedOCR2_8bit = ModelConfiguration(
+        id: "mlx-community/Unlimited-OCR-2-8bit",
+        defaultPrompt: "Multi page parsing."
+    )
+
     static public let bonsai2_27B_ternary_2bit = ModelConfiguration(
         id: "prism-ml/Ternary-Bonsai-2-27B-mlx-2bit",
         defaultPrompt: "Describe the image in English",
@@ -390,6 +399,7 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
             deepseekOCR5bit,
             deepseekOCR2_8bit,
             unlimitedOCR6bit,
+            unlimitedOCR2_8bit,
             bonsai2_27B_ternary_2bit,
             museGlimmer30B4bit,
         ]

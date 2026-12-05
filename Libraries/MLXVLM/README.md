@@ -144,6 +144,18 @@ pack declares DeepSeek-OCR's processor class, so the loader picks this processor
 `model_type`. Opt-in IntegrationTesting: `DeepseekOCR2IntegrationTests`, cache-gated on
 the pack.
 
+Tried Unlimited-OCR-2 Hub packs:
+
+- `mlx-community/Unlimited-OCR-2-8bit` (`VLMRegistry.unlimitedOCR2_8bit`)
+
+Unlimited-OCR-2 keeps `model_type` `unlimited-ocr` and turns on DASH sparse attention
+through its `sparse_attention_config`. Each query attends a local window plus the
+remote 32-token blocks a per-layer router picks, under a page-aware RoPE. Its cache,
+`DashKVCache`, is not trimmable. The processor puts a `<PAGE>` marker before each page
+image and caps gundam tiles at 16; the loader picks it from the pack's DASH config.
+Its default prompt is `"Multi page parsing."`, as the pack card gives it, for one page
+or several; Unlimited-OCR's `"document parsing."` degenerates on this pack.
+
 Tried Unlimited-OCR Hub packs:
 
 - `mlx-community/Unlimited-OCR-6bit` (`VLMRegistry.unlimitedOCR6bit`)
