@@ -289,6 +289,13 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
     /// Prompt prefill step size; `nil` uses the default step size.
     public let prefillStepSize: Int?
 
+    /// Repetition penalty for schema-guided responses; `nil` applies none.
+    ///
+    /// Only a standalone schema request uses it: the penalty adjusts the raw
+    /// logits before the grammar mask, over the engine's default context
+    /// window. Tool-aware, required-tool and reasoning paths ignore it.
+    public let repetitionPenalty: Float?
+
     /// Configuration the framework uses to create and cache executors.
     public var executorConfiguration: Executor.Configuration {
         Executor.Configuration(modelID: modelID)
@@ -334,6 +341,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
         self.capabilities = LanguageModelCapabilities(capabilities)
         self.configurationResolver = configurationResolver
         self.prefillStepSize = prefillStepSize
+        self.repetitionPenalty = nil
         self.weightsLocation = weightsLocation
         self.load = { configuration, progress in
             try await load(configuration, progress.download ?? { _ in })
@@ -361,6 +369,46 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
         self.capabilities = LanguageModelCapabilities(capabilities)
         self.configurationResolver = configurationResolver
         self.prefillStepSize = prefillStepSize
+        self.repetitionPenalty = nil
+        self.weightsLocation = weightsLocation
+        self.load = load
+        self.progress = progress
+    }
+
+    /// Creates an `MLXLanguageModel` that applies a repetition penalty to
+    /// schema-guided responses.
+    ///
+    /// - Parameters:
+    ///   - configuration: Identifies and parameterizes the model.
+    ///   - capabilities: The capabilities this model supports. Stored verbatim.
+    ///   - configurationResolver: Patches a per-call `ModelConfiguration` for
+    ///     this instance.
+    ///   - prefillStepSize: Prompt prefill step size. `nil` uses the default step size.
+    ///   - repetitionPenalty: The penalty for a standalone schema request, applied
+    ///     to the raw logits before the grammar mask. `nil` applies none.
+    ///   - weightsLocation: Resolves a model identifier to its on-disk weights
+    ///     directory, for the availability checks.
+    ///   - progress: Phase-specific load progress handlers.
+    ///   - load: Loads the model container for a configuration.
+    ///
+    /// Instances that share a model identifier share one cached container, so
+    /// building an instance per request does not reload weights.
+    public init(
+        configuration: ModelConfiguration,
+        capabilities: [LanguageModelCapabilities.Capability] = [.guidedGeneration],
+        configurationResolver: any ModelConfigurationResolver =
+            DefaultConfigurationResolver(),
+        prefillStepSize: Int? = nil,
+        repetitionPenalty: Float?,
+        weightsLocation: @Sendable @escaping (String) -> URL,
+        progress: LoadProgressHandlers = .init(),
+        load: @escaping ProgressContainerLoader
+    ) {
+        self.configuration = configuration
+        self.capabilities = LanguageModelCapabilities(capabilities)
+        self.configurationResolver = configurationResolver
+        self.prefillStepSize = prefillStepSize
+        self.repetitionPenalty = repetitionPenalty
         self.weightsLocation = weightsLocation
         self.load = load
         self.progress = progress
@@ -775,6 +823,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             let declaresReasoning = model.capabilities.contains(.reasoning)
             let configurationResolver = model.configurationResolver
             let prefillStepSize = model.prefillStepSize
+            let repetitionPenalty = model.repetitionPenalty
             let labeledAttachments = TranscriptConverter.labeledAttachments(in: request.transcript)
 
             do {
@@ -1238,7 +1287,10 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                             prefillStepSize: prefillStepSize,
                             entryID: entryID,
                             context: context,
-                            channel: channel)
+                            channel: channel,
+                            logitProcessor: GenerateParameters(
+                                repetitionPenalty: repetitionPenalty
+                            ).processor())
                     } else {
                         try await runTextGeneration(
                             reasoningSetup: reasoningSetup,
@@ -1483,7 +1535,8 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             prefillStepSize: Int?,
             entryID: String,
             context: ModelContext,
-            channel: LanguageModelExecutorGenerationChannel
+            channel: LanguageModelExecutorGenerationChannel,
+            logitProcessor: (any LogitProcessor)? = nil
         ) async throws {
             let grammarTokenizer = try await MLXLanguageModel.makeGrammarTokenizer(
                 modelID: modelID,
@@ -1530,6 +1583,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                     closingBias: bias.closing,
                     whitespaceBias: bias.whitespace,
                     whitespaceTokenIDs: bias.whitespaceTokenIDs,
+                    logitProcessor: logitProcessor,
                     prefill: .init(stepSize: prefillStepSize ?? PrefillParameters.defaultStepSize)
                 ) { text in
                     textContinuation.yield(text)
