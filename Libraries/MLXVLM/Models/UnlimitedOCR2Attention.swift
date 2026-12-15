@@ -600,7 +600,8 @@ func dashRouteSelect(
     var cand = remote
     if let candidates {
         cand = remote .&& candidates
-        cand = which(cand.any(axis: -1, keepDims: true), cand, remote)
+        let hasCandidates = cand.any(axis: -1, keepDims: true)
+        cand = which(hasCandidates, cand, remote)
     }
     let x = which(cand, scores * indexScale, MLXArray(entmaxNeg))
     let m = max(1, min(p.topm, blocks))

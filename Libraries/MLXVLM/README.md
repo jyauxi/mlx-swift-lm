@@ -150,7 +150,7 @@ the pack.
 
 Tried Unlimited-OCR-2 Hub packs:
 
-- `mlx-community/Unlimited-OCR-2-8bit` (`VLMRegistry.unlimitedOCR2_8bit`)
+- `mlx-community/Unlimited-OCR-2-8bit` (`VLMRegistry.unlimitedOCR2EightBit`)
 
 Unlimited-OCR-2 keeps `model_type` `unlimited-ocr` and turns on DASH sparse attention
 through its `sparse_attention_config`. Each query attends a local window plus the
