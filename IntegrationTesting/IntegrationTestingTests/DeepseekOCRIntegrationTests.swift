@@ -78,6 +78,38 @@ extension ModelLoadingSuite.DeepseekOCRIntegrationTests {
     }
 }
 
+// MARK: - DeepSeek-OCR-2 (deepseekocr_2)
+//
+// Loads `VLMRegistry.deepseekOCR2_8bit` through the registry, so the model type picks
+// `DeepseekOCR2` and its processor although the pack declares DeepSeek-OCR's. Cache-gated on
+// `mlx-community/DeepSeek-OCR-2-8bit`; OCR accuracy is not asserted.
+
+private let deepseekOCR2ModelId = "mlx-community/DeepSeek-OCR-2-8bit"
+
+@Suite(
+    .serialized,
+    .timeLimit(.minutes(15)),
+    .enabled(if: hfSnapshotDir(modelId: deepseekOCR2ModelId) != nil))
+struct DeepseekOCR2IntegrationTests {
+
+    @Test
+    func loadsDeepseekOCR2AndRunsOCR() async throws {
+        let directory = try #require(hfSnapshotDir(modelId: deepseekOCR2ModelId))
+        let container = try await VLMModelFactory.shared.loadContainer(
+            from: directory, using: #huggingFaceTokenizerLoader())
+
+        #expect(await container.perform { $0.model is DeepseekOCR2 })
+
+        let session = ChatSession(
+            container,
+            generateParameters: GenerateParameters(maxTokens: 32, temperature: 0),
+            processing: .init())
+        let text = try await session.respond(
+            to: "Free OCR.", image: .ciImage(VisionTestImages.solidColor(.white, size: 1280)))
+        #expect(!text.isEmpty, "DeepSeek-OCR-2 produced empty output")
+    }
+}
+
 // MARK: - Unlimited-OCR chat template
 //
 // The processor the `UnlimitedOCRProcessor` key builds must render one `<image>`
