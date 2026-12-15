@@ -358,7 +358,7 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
 
     /// Unlimited-OCR-2: Unlimited-OCR's encoder with page2d RoPE and DASH sparse attention.
     /// Its pack card's prompt is `"Multi page parsing."` for one page or many.
-    static public let unlimitedOCR2_8bit = ModelConfiguration(
+    static public let unlimitedOCR2EightBit = ModelConfiguration(
         id: "mlx-community/Unlimited-OCR-2-8bit",
         defaultPrompt: "Multi page parsing."
     )
@@ -412,7 +412,7 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
             deepseekOCR5bit,
             deepseekOCR2EightBit,
             unlimitedOCR6bit,
-            unlimitedOCR2_8bit,
+            unlimitedOCR2EightBit,
             bonsai2_27B_ternary_2bit,
             museGlimmer30B4bit,
             graniteDoclingV2_500M,

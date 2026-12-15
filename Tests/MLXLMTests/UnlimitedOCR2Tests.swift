@@ -270,6 +270,15 @@ final class UnlimitedOCR2Tests: XCTestCase {
         XCTAssertTrue(caches.allSatisfy { !$0.isTrimmable })
     }
 
+    func testDashModelSanitizeConsumesPerExpertWeightsWhenStacking() throws {
+        let model = UnlimitedOCR(try unlimitedConfiguration(sparse: Self.sparseJSON))
+        let key = "model.layers.0.mlp.experts.0.gate_proj.weight"
+        let weights = model.sanitize(weights: [key: ones([32, 16])])
+        let stackedKey = "model.layers.0.mlp.switch_mlp.gate_proj.weight"
+        XCTAssertEqual(Set(weights.keys), [stackedKey])
+        XCTAssertEqual(weights[stackedKey]?.shape, [1, 32, 16])
+    }
+
     /// Every tensor of a local Unlimited-OCR-2 pack, router weights included, reaches a
     /// parameter, and every parameter is reached. Skips without a pack.
     func testSanitizeOnLocalPackTensorNamesYieldsExactlyTheModuleParameterKeys() throws {
