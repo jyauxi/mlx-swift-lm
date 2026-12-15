@@ -322,7 +322,7 @@ final class UnlimitedOCR2Tests: XCTestCase {
     func testDashConfigBuildsDashAttentionAndOtherConfigsDoNot() throws {
         let dash = try XCTUnwrap(try unlimitedConfiguration(sparse: Self.modelSparseJSON).dash)
         XCTAssertEqual(dash.blockSize, 4)
-        XCTAssertEqual(dash.idxScale, [2.0])
+        XCTAssertEqual(dash.idxScale, [Float(4 / Double(8).squareRoot())])
 
         let model = UnlimitedOCR(try unlimitedConfiguration(sparse: Self.modelSparseJSON))
         let routerKey = "model.layers.0.self_attn.dash_router.head_cls"
