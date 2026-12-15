@@ -80,7 +80,7 @@ extension ModelLoadingSuite.DeepseekOCRIntegrationTests {
 
 // MARK: - DeepSeek-OCR-2 (deepseekocr_2)
 //
-// Loads `VLMRegistry.deepseekOCR2_8bit` through the registry, so the model type picks
+// Loads `VLMRegistry.deepseekOCR2EightBit` through the registry, so the model type picks
 // `DeepseekOCR2` and its processor although the pack declares DeepSeek-OCR's. Cache-gated on
 // `mlx-community/DeepSeek-OCR-2-8bit`; OCR accuracy is not asserted.
 

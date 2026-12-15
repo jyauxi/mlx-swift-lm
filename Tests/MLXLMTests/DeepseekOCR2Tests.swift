@@ -89,6 +89,15 @@ final class DeepseekOCR2Tests: XCTestCase {
         }
     }
 
+    func testSanitizeConsumesPerExpertWeightsWhenStacking() throws {
+        let model = try makeModel()
+        let key = "language_model.model.layers.0.mlp.experts.0.gate_proj.weight"
+        let weights = model.sanitize(weights: [key: ones([64, 32])])
+        let stackedKey = "model.layers.0.mlp.switch_mlp.gate_proj.weight"
+        XCTAssertEqual(Set(weights.keys), [stackedKey])
+        XCTAssertEqual(weights[stackedKey]?.shape, [1, 64, 32])
+    }
+
     /// Every tensor of a local DeepSeek-OCR-2 pack reaches a parameter, and every parameter
     /// is reached (quantization companions count for their `.weight`). Skips without a pack.
     func testSanitizeOnLocalPackTensorNamesYieldsExactlyTheModuleParameterKeys() throws {

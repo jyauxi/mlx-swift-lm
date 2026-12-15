@@ -343,7 +343,7 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
     )
 
     /// DeepSeek-OCR-2: DeepSeek-OCR's decoder with a Qwen2 vision encoder; same prompt modes.
-    static public let deepseekOCR2_8bit = ModelConfiguration(
+    static public let deepseekOCR2EightBit = ModelConfiguration(
         id: "mlx-community/DeepSeek-OCR-2-8bit",
         defaultPrompt: "Free OCR."
     )
@@ -401,7 +401,7 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
             qwen3_8_27B_4bit,
             qwen3_8_27B_8bit,
             deepseekOCR5bit,
-            deepseekOCR2_8bit,
+            deepseekOCR2EightBit,
             unlimitedOCR6bit,
             bonsai2_27B_ternary_2bit,
             museGlimmer30B4bit,

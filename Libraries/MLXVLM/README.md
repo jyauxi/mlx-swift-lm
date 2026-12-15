@@ -137,7 +137,7 @@ see `Libraries/IntegrationTestHelpers/README.md`).
 
 Tried DeepSeek-OCR-2 Hub packs:
 
-- `mlx-community/DeepSeek-OCR-2-8bit` (`VLMRegistry.deepseekOCR2_8bit`)
+- `mlx-community/DeepSeek-OCR-2-8bit` (`VLMRegistry.deepseekOCR2EightBit`)
 
 DeepSeek-OCR-2 (`model_type`: `deepseekocr_2`) keeps DeepSeek-OCR's SAM encoder and
 decoder and replaces CLIP with a Qwen2 encoder over the SAM features. It takes the same
