@@ -271,7 +271,7 @@ final class UnlimitedOCR2Tests: XCTestCase {
     }
 
     func testDashModelSanitizeConsumesPerExpertWeightsWhenStacking() throws {
-        let model = UnlimitedOCR(try unlimitedConfiguration(sparse: Self.sparseJSON))
+        let model = UnlimitedOCR(try unlimitedConfiguration(sparse: Self.modelSparseJSON))
         let key = "model.layers.0.mlp.experts.0.gate_proj.weight"
         let weights = model.sanitize(weights: [key: ones([32, 16])])
         let stackedKey = "model.layers.0.mlp.switch_mlp.gate_proj.weight"
@@ -320,11 +320,11 @@ final class UnlimitedOCR2Tests: XCTestCase {
     // MARK: Configuration and the decoder seam
 
     func testDashConfigBuildsDashAttentionAndOtherConfigsDoNot() throws {
-        let dash = try XCTUnwrap(try unlimitedConfiguration(sparse: Self.sparseJSON).dash)
+        let dash = try XCTUnwrap(try unlimitedConfiguration(sparse: Self.modelSparseJSON).dash)
         XCTAssertEqual(dash.blockSize, 4)
         XCTAssertEqual(dash.idxScale, [2.0])
 
-        let model = UnlimitedOCR(try unlimitedConfiguration(sparse: Self.sparseJSON))
+        let model = UnlimitedOCR(try unlimitedConfiguration(sparse: Self.modelSparseJSON))
         let routerKey = "model.layers.0.self_attn.dash_router.head_cls"
         XCTAssertTrue(model.parameters().flattened().contains { $0.0 == routerKey })
         XCTAssertTrue(try model.newCache(parameters: nil).allSatisfy { $0 is DashKVCache })
@@ -348,6 +348,17 @@ final class UnlimitedOCR2Tests: XCTestCase {
             from: Data(
                 #"{"hidden_size": 16, "num_attention_heads": 2, "max_position_embeddings": 64}"#
                     .utf8))
+    }
+
+    func testDashRejectsIndexWidthThatCannotUseDecoderRoPE() {
+        XCTAssertThrowsError(try unlimitedConfiguration(sparse: Self.sparseJSON)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("sparse_index_dim"))
+        }
+    }
+
+    private static var modelSparseJSON: String {
+        sparseJSON.replacingOccurrences(
+            of: #""sparse_index_dim": 4"#, with: #""sparse_index_dim": 8"#)
     }
 
     private func unlimitedConfiguration(sparse: String?) throws -> DeepseekOCRConfiguration {

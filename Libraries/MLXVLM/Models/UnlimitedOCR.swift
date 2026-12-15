@@ -35,7 +35,7 @@ extension DeepseekOCRProcessor {
         _ config: UnlimitedOCRProcessorConfiguration, tokenizer: any Tokenizer, pageLayout: Bool
     ) -> DeepseekOCRProcessor {
         DeepseekOCRProcessor(
-            config, tokenizer: tokenizer, imagePlaceholder: .single,
+            config, tokenizer: tokenizer, imagePlaceholder: pageLayout ? .perImage : .single,
             defaultMaxNumTiles: config.maxCrops
                 ?? (pageLayout ? unlimited2MaxNumTiles : unlimitedMaxNumTiles),
             pageLayout: pageLayout)
@@ -58,20 +58,12 @@ extension DeepseekOCRProcessor {
 /// DASH `sparse_attention_config`, as `UnlimitedOCRHFProcessor.from_pretrained` turns on
 /// `page_layout`. Both generations share `model_type` and processor files.
 struct UnlimitedOCR2ProcessorResolver: VLMProcessorLoadingResolver {
-    private struct Probe: Decodable {
-        struct Sparse: Decodable {
-            let trainingStage: String?
-            enum CodingKeys: String, CodingKey { case trainingStage = "training_stage" }
-        }
-        let sparse: Sparse?
-        enum CodingKeys: String, CodingKey { case sparse = "sparse_attention_config" }
-    }
-
     func processorType(
         for context: VLMProcessorLoadingContext, declaredProcessorType: String?
     ) throws -> String? {
         guard ["unlimited-ocr", "unlimited_ocr"].contains(context.modelType),
-            let probe = try? JSONDecoder().decode(Probe.self, from: context.configurationData),
+            let probe = try? JSONDecoder().decode(
+                DashConfigurationLookup.self, from: context.configurationData),
             probe.sparse?.trainingStage == "dash"
         else { return nil }
         return "UnlimitedOCR2Processor"
