@@ -1357,6 +1357,17 @@ extension DeepseekOCRProcessorTests {
         XCTAssertEqual(spy.renderedContents, ["<PAGE><image>document parsing."])
     }
 
+    func testUnlimited2MarksEveryImageAcrossStructuredTurns() async throws {
+        let spy = PromptRecordingTokenizer()
+        let page = UserInput.Image.ciImage(makeSolidImage(width: 64, height: 64, color: .white))
+        let input = UserInput(
+            chat: [.user("First.", images: [page, page]), .user("Next.", images: [page])],
+            additionalContext: DeepseekOCRProcessor.modeContext(.base))
+        _ = try await makeUnlimited2Processor(tokenizer: spy).internalPrepare(input: input)
+        XCTAssertEqual(
+            spy.renderedContents, ["<PAGE><image><PAGE><image>First.", "<PAGE><image>Next."])
+    }
+
     /// The page layout caps gundam tiles at 16 and pads a single base-mode page to 1024².
     func testUnlimited2CapsTilesAtSixteenAndPadsBaseModeTo1024() async throws {
         let processor = try makeUnlimited2Processor()
@@ -1398,6 +1409,14 @@ extension DeepseekOCRProcessorTests {
         XCTAssertEqual(
             try processorType(#"{"sparse_attention_config": {"training_stage": "dash"}}"#),
             "UnlimitedOCR2Processor")
+        XCTAssertEqual(
+            try processorType(
+                #"{"language_config": {"sparse_attention_config": {"training_stage": "dash"}}}"#),
+            "UnlimitedOCR2Processor")
+        XCTAssertEqual(
+            try processorType(
+                #"{"text_config": {"sparse_attention_config": {"training_stage": "warmup"}}, "sparse_attention_config": {"training_stage": "dash"}}"#
+            ), "UnlimitedOCRProcessor")
         XCTAssertEqual(try processorType("{}"), "UnlimitedOCRProcessor")
     }
 }

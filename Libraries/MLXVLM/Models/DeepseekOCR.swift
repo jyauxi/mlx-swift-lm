@@ -253,16 +253,6 @@ public struct DeepseekOCRConfiguration: Decodable, Sendable {
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        // Unlimited-OCR-2 keeps `model_type: unlimited-ocr` and adds sparse attention. The
-        // text section's `sparse_attention_config` wins over the top-level one (`config.py`).
-        let sections = try [CodingKeys.textConfiguration, .languageConfiguration]
-            .filter { try container.contains($0) && !container.decodeNil(forKey: $0) }
-            .map { try container.nestedContainer(keyedBy: CodingKeys.self, forKey: $0) }
-        var sparse: DashConfiguration?
-        for section in sections + [container] where sparse == nil {
-            sparse = try section.decodeIfPresent(
-                DashConfiguration.self, forKey: .sparseAttentionConfig)
-        }
         self.visionConfiguration = try container.decode(
             VisionConfiguration.self, forKey: .visionConfiguration)
         if let text = try container.decodeIfPresent(
@@ -279,13 +269,38 @@ public struct DeepseekOCRConfiguration: Decodable, Sendable {
             Int.self, forKey: ._topLevelSlidingWindowSize)
         self._topLevelSlidingWindow = try container.decodeIfPresent(
             Int.self, forKey: ._topLevelSlidingWindow)
-        if let sparse, sparse.isDash {
-            self.dash = try DashParams(
-                sparse, numLayers: textConfiguration.numHiddenLayers,
-                headDim: textConfiguration.hiddenSize / textConfiguration.numAttentionHeads)
+        if let sparse = try DashConfigurationLookup(from: decoder).sparse, sparse.isDash {
+            let headDim = textConfiguration.hiddenSize / textConfiguration.numAttentionHeads
+            let params = try DashParams(
+                sparse, numLayers: textConfiguration.numHiddenLayers, headDim: headDim)
+            guard params.indexDim == headDim else {
+                throw VLMError.processing(
+                    "Unlimited-OCR-2: sparse_index_dim must match the attention head width (\(headDim))"
+                )
+            }
+            self.dash = params
         } else {
             self.dash = nil
         }
+    }
+}
+
+/// The model and processor resolve sparse settings from the same checkpoint sections.
+struct DashConfigurationLookup: Decodable {
+    let sparse: DashConfiguration?
+
+    init(from decoder: any Decoder) throws {
+        typealias Key = DeepseekOCRConfiguration.CodingKeys
+        let container = try decoder.container(keyedBy: Key.self)
+        let sections = try [Key.textConfiguration, .languageConfiguration]
+            .filter { try container.contains($0) && !container.decodeNil(forKey: $0) }
+            .map { try container.nestedContainer(keyedBy: Key.self, forKey: $0) }
+        var resolved: DashConfiguration?
+        for section in sections + [container] where resolved == nil {
+            resolved = try section.decodeIfPresent(
+                DashConfiguration.self, forKey: .sparseAttentionConfig)
+        }
+        sparse = resolved
     }
 }
 
@@ -536,6 +551,8 @@ public struct DeepseekOCRMessageGenerator: MessageGenerator {
     public enum ImagePlaceholder: Sendable {
         /// `deepseekocr` (`IMAGE_TOKEN_NEWLINE`): `"<image>\n"` once per image.
         case perImageWithNewline
+        /// Unlimited-OCR-2 page layout uses one adjacent placeholder per image.
+        case perImage
         /// `unlimited-ocr` (`SINGLE_IMAGE_TOKEN`): one bare `"<image>"` whatever the image count.
         case single
     }
@@ -568,6 +585,8 @@ public struct DeepseekOCRMessageGenerator: MessageGenerator {
         switch imagePlaceholder {
         case .perImageWithNewline:
             placeholders = String(repeating: imageToken + "\n", count: message.images.count)
+        case .perImage:
+            placeholders = String(repeating: imageToken, count: message.images.count)
         case .single:
             placeholders = message.images.isEmpty ? "" : imageToken
         }
