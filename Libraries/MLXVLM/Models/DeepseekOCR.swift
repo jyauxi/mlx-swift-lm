@@ -544,12 +544,13 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
     ///
     /// Select via ``modeContext(_:)`` on `ChatSession` / `UserInput.additionalContext`.
     public enum Mode: String, Sendable, CaseIterable {
-        /// Multi-resolution OCR: 1024² global view + 640² local tiles when the page
-        /// exceeds 640×640 (Python `cropping=True`, `base_size=1024`). Default.
+        /// Default multi-resolution mode (Python `cropping=True`), with a 1024² global view.
+        /// DeepSeek-OCR and Unlimited-OCR add 640² tiles when the page exceeds 640×640.
+        /// DeepSeek-OCR-2 adds 768² tiles to every page, with a default cap of 6.
         case gundam
         /// Global-view-only (Python `cropping=False`).
         /// Single-page DeepSeek default pad is 640² (`localImageSize`).
-        /// Unlimited multipage / PDF uses 1024² (`baseSize`) — see prepare.
+        /// Unlimited multipage / PDF and all DeepSeek-OCR-2 pages use 1024² (`baseSize`).
         case base
     }
 
@@ -561,7 +562,7 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
 
     /// `UserInput.additionalContext` key overriding the pack's gundam tile cap. Accepts an integer
     /// or an integer string. The minimum is 2 for DeepSeek-OCR and Unlimited-OCR and 1 for
-    /// DeepSeek-OCR-2.
+    /// DeepSeek-OCR-2. Its default cap is 6.
     public static let maxNumTilesContextKey = "deepseekocr_max_num_tiles"
 
     @_spi(Testing)
@@ -666,7 +667,8 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
     /// DeepSeek-OCR-2's default tile cap (`max_patches=6`).
     public static let ocr2MaxNumTiles = 6
 
-    /// The DeepSeek-OCR-2 processor: 768² tiles, 1 to 6 per page, and a flat image-token run
+    /// The DeepSeek-OCR-2 processor: 768² tiles in gundam mode, up to 6 per page by default,
+    /// and a flat image-token run
     /// (mlx-vlm `DeepseekOCR2Processor`). The pack declares `DeepseekVLV2Processor`, as
     /// DeepSeek-OCR's does, so the loader selects this one by `model_type`.
     public static func ocr2(

@@ -140,10 +140,11 @@ Tried DeepSeek-OCR-2 Hub packs:
 - `mlx-community/DeepSeek-OCR-2-8bit` (`VLMRegistry.deepseekOCR2EightBit`)
 
 DeepSeek-OCR-2 (`model_type`: `deepseekocr_2`) keeps DeepSeek-OCR's SAM encoder and
-decoder and replaces CLIP with a Qwen2 encoder over the SAM features. It takes the same
-prompts and modes. Its processor, `DeepseekOCRProcessor.ocr2(_:tokenizer:)`, tiles every page
-in 768² tiles (at most 6 by default) and lays the image tokens out as one flat run. The
-pack declares DeepSeek-OCR's processor class, so the loader picks this processor by
+decoder and replaces CLIP with a Qwen2 encoder over the SAM features. It accepts DeepSeek-OCR's
+prompts and the `gundam` and `base` mode names. Its processor,
+`DeepseekOCRProcessor.ocr2(_:tokenizer:)`, uses a 1024² global view in both modes. Gundam mode
+also tiles every page in 768² tiles (at most 6 by default). Each page's image tokens form one
+flat run. The pack declares DeepSeek-OCR's processor class, so the loader picks this processor by
 `model_type`. Opt-in IntegrationTesting: `DeepseekOCR2IntegrationTests`, cache-gated on
 the pack.
 
@@ -174,13 +175,13 @@ checks the pack's own chat template renders that single `<image>`.
 
 ### DeepSeek-OCR processor modes
 
-`DeepseekOCRProcessor` (both packs) supports two modes,
+`DeepseekOCRProcessor` (DeepSeek-OCR, Unlimited-OCR, and DeepSeek-OCR-2) supports two modes,
 selected via `ChatSession` / `UserInput` additional context:
 
 | Mode | Context | Behavior (matches Python) |
 |------|---------|---------------------------|
-| `gundam` (default) | omit or `DeepseekOCRProcessor.modeContext(.gundam)` | 1024² global + 640² local tiles when page > 640×640 (`cropping=True`; `max_num`: pack default (9 DeepSeek / 32 Unlimited); override with `maxNumTilesContextKey`) |
-| `base` | `DeepseekOCRProcessor.modeContext(.base)` | Single-page: 640² padded view. Multipage (`images.count > 1`): 1024² per page (Unlimited PDF/`infer_multi`). No local tiles (`cropping=False`). |
+| `gundam` (default) | omit or `DeepseekOCRProcessor.modeContext(.gundam)` | 1024² global view. DeepSeek-OCR and Unlimited-OCR add 640² tiles when the page exceeds 640×640 (caps 9 and 32). DeepSeek-OCR-2 adds 768² tiles on every page (cap 6). Override the cap with `maxNumTilesContextKey`. |
+| `base` | `DeepseekOCRProcessor.modeContext(.base)` | Global view only. DeepSeek-OCR and Unlimited-OCR use 640² for a single page and 1024² per page for multiple pages (Unlimited PDF/`infer_multi`). DeepSeek-OCR-2 uses 1024² per page. |
 
 ```swift
 // Fused multipage (Python Unlimited: prompt + N pages @ 1024 base, one generation)
