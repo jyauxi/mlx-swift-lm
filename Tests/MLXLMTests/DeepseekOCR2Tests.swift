@@ -98,43 +98,6 @@ final class DeepseekOCR2Tests: XCTestCase {
         XCTAssertEqual(weights[stackedKey]?.shape, [1, 64, 32])
     }
 
-    /// Every tensor of a local DeepSeek-OCR-2 pack reaches a parameter, and every parameter
-    /// is reached (quantization companions count for their `.weight`). Skips without a pack.
-    func testSanitizeOnLocalPackTensorNamesYieldsExactlyTheModuleParameterKeys() throws {
-        let snapshots = FileManager.default.homeDirectoryForCurrentUser.appending(
-            path: ".cache/huggingface/hub/models--mlx-community--DeepSeek-OCR-2-8bit/snapshots")
-        let packs =
-            ((try? FileManager.default.contentsOfDirectory(
-                at: snapshots, includingPropertiesForKeys: nil)) ?? [])
-            .filter { !((try? safetensorWeightURLs(in: $0)) ?? []).isEmpty }
-        guard !packs.isEmpty else { throw XCTSkip("no local DeepSeek-OCR-2 pack") }
-
-        for pack in packs {
-            let config = try JSONDecoder().decode(
-                DeepseekOCR2Configuration.self,
-                from: Data(contentsOf: pack.appending(path: "config.json")))
-            let names = try safetensorWeightURLs(in: pack).flatMap {
-                try safetensorSpansInFileOrder(url: $0).map(\.name)
-            }
-            let model = DeepseekOCR2(config)
-            let moduleKeys = Set(model.parameters().flattened().map(\.0))
-            let sanitized = Set(
-                model.sanitize(
-                    weights: Dictionary(uniqueKeysWithValues: names.map { ($0, zeros([1, 1])) })
-                ).keys)
-            let loadable = Set(
-                sanitized.compactMap { key -> String? in
-                    for companion in [".scales", ".biases"] where key.hasSuffix(companion) {
-                        let weight = String(key.dropLast(companion.count)) + ".weight"
-                        return moduleKeys.contains(weight) ? nil : key
-                    }
-                    return key
-                })
-            XCTAssertEqual(loadable.subtracting(moduleKeys), [], "\(pack.lastPathComponent)")
-            XCTAssertEqual(moduleKeys.subtracting(loadable), [], "\(pack.lastPathComponent)")
-        }
-    }
-
     /// Callers that skip the processor can hand `prepare` rank-1 tokens; they must give the
     /// rank-2 logits.
     func testPrepareTreatsRankOneTokensAsOneBatch() throws {

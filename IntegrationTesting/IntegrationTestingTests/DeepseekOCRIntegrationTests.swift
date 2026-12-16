@@ -4,11 +4,13 @@ import CoreImage
 import Foundation
 import HuggingFace
 import IntegrationTestHelpers
+import MLX
 import MLXHuggingFace
-import MLXLMCommon
 import MLXVLM
 import Testing
 import Tokenizers
+
+@testable import MLXLMCommon
 
 // MARK: - DeepSeek-OCR (deepseekocr) IntegrationTesting example
 //
@@ -86,17 +88,25 @@ extension ModelLoadingSuite.DeepseekOCRIntegrationTests {
 
 private let deepseekOCR2ModelId = "mlx-community/DeepSeek-OCR-2-8bit"
 
-@Suite(
-    .serialized,
-    .timeLimit(.minutes(15)),
-    .enabled(if: hfSnapshotDir(modelId: deepseekOCR2ModelId) != nil))
-struct DeepseekOCR2IntegrationTests {
+extension ModelLoadingSuite {
+    @Suite(
+        .serialized,
+        .timeLimit(.minutes(15)),
+        .enabled(if: hfSnapshotDir(modelId: deepseekOCR2ModelId) != nil))
+    struct DeepseekOCR2IntegrationTests {}
+}
+
+extension ModelLoadingSuite.DeepseekOCR2IntegrationTests {
 
     @Test
     func loadsDeepseekOCR2AndRunsOCR() async throws {
         let directory = try #require(hfSnapshotDir(modelId: deepseekOCR2ModelId))
-        let container = try await VLMModelFactory.shared.loadContainer(
-            from: directory, using: #huggingFaceTokenizerLoader())
+        let container = try await TestModelManager.shared.load(
+            "deepseekocr2-container:\(directory.path)"
+        ) {
+            try await VLMModelFactory.shared.loadContainer(
+                from: directory, using: #huggingFaceTokenizerLoader())
+        }
 
         #expect(await container.perform { $0.model is DeepseekOCR2 })
 
@@ -107,6 +117,46 @@ struct DeepseekOCR2IntegrationTests {
         let text = try await session.respond(
             to: "Free OCR.", image: .ciImage(VisionTestImages.solidColor(.white, size: 1280)))
         #expect(!text.isEmpty, "DeepSeek-OCR-2 produced empty output")
+    }
+
+    /// Every tensor of a local DeepSeek-OCR-2 pack reaches a parameter, and every parameter
+    /// is reached (quantization companions count for their `.weight`). Skips without a pack.
+    @Test
+    func testSanitizeOnLocalPackTensorNamesYieldsExactlyTheModuleParameterKeys() async throws {
+        let directory = try #require(hfSnapshotDir(modelId: deepseekOCR2ModelId))
+        let snapshots = directory.deletingLastPathComponent()
+        let packs = try FileManager.default.contentsOfDirectory(
+            at: snapshots, includingPropertiesForKeys: nil
+        ).filter { !((try? safetensorWeightURLs(in: $0)) ?? []).isEmpty }
+        try #require(!packs.isEmpty, "no local DeepSeek-OCR-2 weights")
+
+        for pack in packs {
+            let names = try safetensorWeightURLs(in: pack).flatMap {
+                try safetensorSpansInFileOrder(url: $0).map(\.name)
+            }
+            let model = try await TestModelManager.shared.load("deepseekocr2-sanitize:\(pack.path)")
+            {
+                let config = try JSONDecoder().decode(
+                    DeepseekOCR2Configuration.self,
+                    from: Data(contentsOf: pack.appending(path: "config.json")))
+                return DeepseekOCR2(config)
+            }
+            let moduleKeys = Set(model.parameters().flattened().map(\.0))
+            let sanitized = Set(
+                model.sanitize(
+                    weights: Dictionary(uniqueKeysWithValues: names.map { ($0, zeros([1, 1])) })
+                ).keys)
+            let loadable = Set(
+                sanitized.compactMap { key -> String? in
+                    for companion in [".scales", ".biases"] where key.hasSuffix(companion) {
+                        let weight = String(key.dropLast(companion.count)) + ".weight"
+                        return moduleKeys.contains(weight) ? nil : key
+                    }
+                    return key
+                })
+            #expect(loadable.subtracting(moduleKeys).isEmpty, "\(pack.lastPathComponent)")
+            #expect(moduleKeys.subtracting(loadable).isEmpty, "\(pack.lastPathComponent)")
+        }
     }
 }
 
