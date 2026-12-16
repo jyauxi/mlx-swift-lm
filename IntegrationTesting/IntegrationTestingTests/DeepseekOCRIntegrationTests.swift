@@ -89,6 +89,14 @@ extension ModelLoadingSuite.DeepseekOCRIntegrationTests {
 
 private let deepseekOCR2ModelId = "mlx-community/DeepSeek-OCR-2-8bit"
 
+private func cachedDeepseekOCR2WeightPacks() -> [URL] {
+    guard let directory = hfSnapshotDir(modelId: deepseekOCR2ModelId),
+        let snapshots = try? FileManager.default.contentsOfDirectory(
+            at: directory.deletingLastPathComponent(), includingPropertiesForKeys: nil)
+    else { return [] }
+    return snapshots.filter { !((try? safetensorWeightURLs(in: $0)) ?? []).isEmpty }
+}
+
 extension ModelLoadingSuite {
     @Suite(
         .serialized,
@@ -122,13 +130,9 @@ extension ModelLoadingSuite.DeepseekOCR2IntegrationTests {
 
     /// Every tensor of a local DeepSeek-OCR-2 pack reaches a parameter, and every parameter
     /// is reached (quantization companions count for their `.weight`). Skips without a pack.
-    @Test
+    @Test(.enabled(if: !cachedDeepseekOCR2WeightPacks().isEmpty))
     func testSanitizeOnLocalPackTensorNamesYieldsExactlyTheModuleParameterKeys() async throws {
-        let directory = try #require(hfSnapshotDir(modelId: deepseekOCR2ModelId))
-        let snapshots = directory.deletingLastPathComponent()
-        let packs = try FileManager.default.contentsOfDirectory(
-            at: snapshots, includingPropertiesForKeys: nil
-        ).filter { !((try? safetensorWeightURLs(in: $0)) ?? []).isEmpty }
+        let packs = cachedDeepseekOCR2WeightPacks()
         try #require(!packs.isEmpty, "no local DeepSeek-OCR-2 weights")
 
         for pack in packs {

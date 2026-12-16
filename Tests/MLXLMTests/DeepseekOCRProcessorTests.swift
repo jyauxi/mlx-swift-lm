@@ -381,6 +381,7 @@ final class DeepseekOCRProcessorTests: XCTestCase {
                 prompt: "document parsing.", images: [.ciImage(page)], additionalContext: context)
             for (name, processor, tiles) in processors {
                 let prepared = try await processor.internalPrepare(input: input)
+                XCTAssertTrue(prepared.hasLocalCrops, name)
                 XCTAssertEqual(
                     prepared.localCrops.shape[0], tiles, "\(name), cap: \(type(of: cap))")
             }
