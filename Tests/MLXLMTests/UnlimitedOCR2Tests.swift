@@ -342,6 +342,64 @@ final class UnlimitedOCR2Tests: XCTestCase {
         XCTAssertThrowsError(try unlimitedConfiguration(sparse: indexer))
     }
 
+    func testDashRejectsZeroBlockSize() {
+        let sparse = Self.modelSparseJSON.replacingOccurrences(
+            of: #""sparse_block_size": 4"#, with: #""sparse_block_size": 0"#)
+        XCTAssertThrowsError(try unlimitedConfiguration(sparse: sparse)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("sparse_block_size"))
+        }
+    }
+
+    func testLinearDashDoesNotRequirePagePairs() throws {
+        let sparse = Self.modelSparseJSON
+            .replacingOccurrences(
+                of: #""sparse_main_rope_mode": "page2d""#, with: #""sparse_main_rope_mode": "1d""#
+            )
+            .replacingOccurrences(of: #""sparse_rope_page_pairs": 1, "#, with: "")
+        let dash = try XCTUnwrap(try unlimitedConfiguration(sparse: sparse).dash)
+        XCTAssertFalse(dash.page2d)
+    }
+
+    func testDashRejectsTooManyPagePairs() {
+        let sparse = Self.modelSparseJSON.replacingOccurrences(
+            of: #""sparse_rope_page_pairs": 1"#, with: #""sparse_rope_page_pairs": 5"#)
+        XCTAssertThrowsError(try unlimitedConfiguration(sparse: sparse)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("sparse_rope_page_pairs"))
+        }
+    }
+
+    func testDashRejectsZeroAttentionHeads() {
+        XCTAssertThrowsError(
+            try unlimitedConfiguration(sparse: Self.modelSparseJSON, attentionHeads: 0)
+        ) { error in
+            XCTAssertTrue(error.localizedDescription.contains("num_attention_heads"))
+        }
+    }
+
+    func testDashWithoutSparseAttentionIsRefusedOnDirectConstruction() {
+        XCTAssertThrowsError(
+            try UnlimitedOCR(unlimitedConfiguration(sparse: Self.disabledSparseJSON))
+        ) { error in
+            XCTAssertTrue(error.localizedDescription.contains("use_sparse_attention"))
+        }
+    }
+
+    func testDashWithoutSparseAttentionIsRefusedByFactory() async {
+        do {
+            _ = try await VLMTypeRegistry.shared.createModel(
+                configuration: configurationData(sparse: Self.disabledSparseJSON),
+                modelType: "unlimited-ocr")
+            XCTFail("Expected DASH without sparse attention to be refused")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("use_sparse_attention"))
+        }
+    }
+
+    private static var disabledSparseJSON: String {
+        modelSparseJSON.replacingOccurrences(
+            of: #""use_sparse_attention": true"#, with: #""use_sparse_attention": false"#)
+    }
+
     private func textConfiguration() throws -> DeepseekOCRConfiguration.TextConfiguration {
         try JSONDecoder().decode(
             DeepseekOCRConfiguration.TextConfiguration.self,
@@ -361,13 +419,25 @@ final class UnlimitedOCR2Tests: XCTestCase {
             of: #""sparse_index_dim": 4"#, with: #""sparse_index_dim": 8"#)
     }
 
-    private func unlimitedConfiguration(sparse: String?) throws -> DeepseekOCRConfiguration {
+    private func unlimitedConfiguration(
+        sparse: String?, attentionHeads: Int = 2, ropeScaling: String = "null"
+    ) throws -> DeepseekOCRConfiguration {
+        try JSONDecoder().decode(
+            DeepseekOCRConfiguration.self,
+            from: configurationData(
+                sparse: sparse, attentionHeads: attentionHeads, ropeScaling: ropeScaling))
+    }
+
+    private func configurationData(
+        sparse: String?, attentionHeads: Int = 2, ropeScaling: String = "null"
+    ) -> Data {
         let json = """
             {"model_type": "unlimited-ocr", "vision_config": {},
              "language_config": {"vocab_size": 32, "hidden_size": 16, "intermediate_size": 32,
-              "num_hidden_layers": 1, "num_attention_heads": 2, "num_key_value_heads": 2}
+              "num_hidden_layers": 1, "num_attention_heads": \(attentionHeads),
+              "num_key_value_heads": 2, "rope_scaling": \(ropeScaling)}
              \(sparse.map { ", \"sparse_attention_config\": \($0)" } ?? "")}
             """
-        return try JSONDecoder().decode(DeepseekOCRConfiguration.self, from: Data(json.utf8))
+        return Data(json.utf8)
     }
 }

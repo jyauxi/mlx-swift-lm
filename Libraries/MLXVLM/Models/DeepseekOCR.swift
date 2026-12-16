@@ -269,7 +269,16 @@ public struct DeepseekOCRConfiguration: Decodable, Sendable {
             Int.self, forKey: ._topLevelSlidingWindowSize)
         self._topLevelSlidingWindow = try container.decodeIfPresent(
             Int.self, forKey: ._topLevelSlidingWindow)
-        if let sparse = try DashConfigurationLookup(from: decoder).sparse, sparse.isDash {
+        if let sparse = try DashConfigurationLookup(from: decoder).sparse,
+            sparse.trainingStage == "dash"
+        {
+            guard sparse.isDash else {
+                throw VLMError.processing(
+                    "Unlimited-OCR-2: training_stage dash requires use_sparse_attention: true")
+            }
+            guard textConfiguration.numAttentionHeads >= 1 else {
+                throw VLMError.processing("Unlimited-OCR-2: num_attention_heads must be at least 1")
+            }
             let headDim = textConfiguration.hiddenSize / textConfiguration.numAttentionHeads
             let params = try DashParams(
                 sparse, numLayers: textConfiguration.numHiddenLayers, headDim: headDim)

@@ -96,6 +96,17 @@ struct DashParams: Sendable {
     var localWindow: Int { localBlocks * blockSize }
 
     init(_ c: DashConfiguration, numLayers: Int, headDim: Int) throws {
+        let blockSize = c.blockSize ?? 128
+        guard blockSize >= 1 else {
+            throw VLMError.processing("Unlimited-OCR-2: sparse_block_size must be at least 1")
+        }
+        let page2d = (c.mainRopeMode ?? "1d").lowercased() == "page2d"
+        let ropePagePairs = c.ropePagePairs ?? (page2d ? 8 : 0)
+        let maxPagePairs = headDim / 2
+        guard ropePagePairs >= 0, ropePagePairs <= maxPagePairs else {
+            throw VLMError.processing(
+                "Unlimited-OCR-2: sparse_rope_page_pairs must be between 0 and \(maxPagePairs)")
+        }
         let indexDim = c.indexDim ?? headDim
         let freq = c.attentionFreq ?? Array(repeating: 1, count: numLayers)
         func perLayer(_ values: [Float]?, _ slot: Int, _ fallback: Float) -> Float {
@@ -116,7 +127,7 @@ struct DashParams: Sendable {
             throw VLMError.processing(
                 "Unlimited-OCR-2: dash_stage0=\(stage0) is not supported (only head_cls is)")
         }
-        self.blockSize = c.blockSize ?? 128
+        self.blockSize = blockSize
         self.localBlocks = max(1, c.localBlock ?? 1)
         self.indexDim = indexDim
         self.topk = (c.topkBlocks ?? 0) == 0 ? 12 : c.topkBlocks!
@@ -125,10 +136,10 @@ struct DashParams: Sendable {
         self.imageTokenId = c.imageTokenId ?? 128_815
         self.pageTokenId = c.pageTokenId
         self.perPageImageTokens = c.perPageImageTokens ?? 273
-        self.page2d = (c.mainRopeMode ?? "1d").lowercased() == "page2d"
+        self.page2d = page2d
         self.ropeTokTheta = c.ropeTokTheta ?? 10_000
         self.ropePageTheta = c.ropePageTheta ?? 256
-        self.ropePagePairs = c.ropePagePairs ?? 8
+        self.ropePagePairs = ropePagePairs
         self.ropeTokFreqMode = (c.ropeTokFreqMode ?? "truncate").lowercased()
         self.ropePageMod = c.ropePageMod ?? 0
         self.idxScale = scales
