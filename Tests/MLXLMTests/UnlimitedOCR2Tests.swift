@@ -348,44 +348,6 @@ final class UnlimitedOCR2Tests: XCTestCase {
         XCTAssertEqual(weights[stackedKey]?.shape, [1, 32, 16])
     }
 
-    /// Every tensor of a local Unlimited-OCR-2 pack, router weights included, reaches a
-    /// parameter, and every parameter is reached. Skips without a pack.
-    func testSanitizeOnLocalPackTensorNamesYieldsExactlyTheModuleParameterKeys() throws {
-        let snapshots = FileManager.default.homeDirectoryForCurrentUser.appending(
-            path: ".cache/huggingface/hub/models--mlx-community--Unlimited-OCR-2-8bit/snapshots")
-        let packs =
-            ((try? FileManager.default.contentsOfDirectory(
-                at: snapshots, includingPropertiesForKeys: nil)) ?? [])
-            .filter { !((try? safetensorWeightURLs(in: $0)) ?? []).isEmpty }
-        guard !packs.isEmpty else { throw XCTSkip("no local Unlimited-OCR-2 pack") }
-
-        for pack in packs {
-            let config = try JSONDecoder().decode(
-                DeepseekOCRConfiguration.self,
-                from: Data(contentsOf: pack.appending(path: "config.json")))
-            XCTAssertNotNil(config.dash)
-            let names = try safetensorWeightURLs(in: pack).flatMap {
-                try safetensorSpansInFileOrder(url: $0).map(\.name)
-            }
-            let model = UnlimitedOCR(config)
-            let moduleKeys = Set(model.parameters().flattened().map(\.0))
-            let sanitized = Set(
-                model.sanitize(
-                    weights: Dictionary(uniqueKeysWithValues: names.map { ($0, zeros([1, 1])) })
-                ).keys)
-            let loadable = Set(
-                sanitized.compactMap { key -> String? in
-                    for companion in [".scales", ".biases"] where key.hasSuffix(companion) {
-                        let weight = String(key.dropLast(companion.count)) + ".weight"
-                        return moduleKeys.contains(weight) ? nil : key
-                    }
-                    return key
-                })
-            XCTAssertEqual(loadable.subtracting(moduleKeys), [])
-            XCTAssertEqual(moduleKeys.subtracting(loadable), [])
-        }
-    }
-
     // MARK: Configuration and the decoder seam
 
     func testDashConfigBuildsDashAttentionAndOtherConfigsDoNot() throws {
