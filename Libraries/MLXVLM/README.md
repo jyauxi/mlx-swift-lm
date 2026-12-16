@@ -152,8 +152,9 @@ Tried Unlimited-OCR-2 Hub packs:
 
 - `mlx-community/Unlimited-OCR-2-8bit` (`VLMRegistry.unlimitedOCR2EightBit`)
 
-Unlimited-OCR-2 keeps `model_type` `unlimited-ocr` and turns on DASH sparse attention
-through its `sparse_attention_config`. Each query attends a local window plus the
+Unlimited-OCR-2 keeps `model_type` `unlimited-ocr` and turns on SR-SWA (Sparse Reference
+Sliding Window Attention), called DASH in the authors' code, through its
+`sparse_attention_config`. Each query attends a local window plus the
 remote 32-token blocks a per-layer router picks, under a page-aware RoPE. Its cache,
 `DashKVCache`, is not trimmable. DASH currently uses only full-precision KV caches.
 The processor puts a `<PAGE>` marker before each page
