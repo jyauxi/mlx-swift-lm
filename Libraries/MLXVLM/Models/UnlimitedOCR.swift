@@ -34,9 +34,10 @@ extension DeepseekOCRProcessor {
     private static func unlimited(
         _ config: UnlimitedOCRProcessorConfiguration, tokenizer: any Tokenizer, pageLayout: Bool
     ) -> DeepseekOCRProcessor {
-        DeepseekOCRProcessor(
+        let maxCrops = config.maxCrops.flatMap { $0 == 0 ? nil : $0 }
+        return DeepseekOCRProcessor(
             config, tokenizer: tokenizer, imagePlaceholder: pageLayout ? .perImage : .single,
-            defaultMaxNumTiles: config.maxCrops
+            defaultMaxNumTiles: maxCrops
                 ?? (pageLayout ? unlimited2MaxNumTiles : unlimitedMaxNumTiles),
             pageLayout: pageLayout)
     }

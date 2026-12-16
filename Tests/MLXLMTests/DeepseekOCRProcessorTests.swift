@@ -1420,6 +1420,20 @@ extension DeepseekOCRProcessorTests {
         }
     }
 
+    func testUnlimitedOCRZeroMaxCropsUsesLayoutDefault() async throws {
+        let json = Self.processorConfigJSON.replacingOccurrences(
+            of: "\"patch_size\": 16,", with: "\"patch_size\": 16, \"max_crops\": 0,")
+        for (key, expectedCap) in [
+            ("UnlimitedOCRProcessor", 32), ("UnlimitedOCR2Processor", 16),
+        ] {
+            let created = try await VLMProcessorTypeRegistry.shared.createModel(
+                configuration: Data(json.utf8), processorType: key,
+                tokenizer: DeterministicTokenizer())
+            let processor = try XCTUnwrap(created as? DeepseekOCRProcessor)
+            XCTAssertEqual(processor.defaultMaxNumTiles, expectedCap, key)
+        }
+    }
+
     /// Unlimited-OCR-2 shares Unlimited-OCR's `model_type`; its DASH config picks the processor.
     func testDashConfigSelectsTheUnlimitedOCR2Processor() throws {
         func processorType(_ config: String) throws -> String? {
