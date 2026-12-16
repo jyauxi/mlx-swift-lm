@@ -117,24 +117,61 @@ final class UnlimitedOCR2Tests: XCTestCase {
         }
     }
 
-    /// A later prompt (a follow-up turn) continues the cached ids: the cached prompt, the
-    /// decoded tokens, then the new suffix (`language.py` rebuilds the bookkeeping).
+    /// Rebuilds page positions for a follow-up over a live prefix, including decoded tokens.
     func testFollowUpPromptRebuildsPagesFromTheCachedIds() throws {
-        let decoder = DashDecoder(params: try params(), text: try textConfiguration())
-        let cache = try XCTUnwrap(decoder.makeCaches(layers: 1).first as? DashKVCache)
-        _ = decoder.context(
-            cache: cache, tokens: MLXArray(Self.prompt.map(Int32.init)).reshaped(1, -1),
-            length: 13, dtype: .float32, prompt: true)
-        cache.offset = 13
-        _ = decoder.context(
-            cache: cache, tokens: MLXArray([Int32(5)]).reshaped(1, 1), length: 1,
-            dtype: .float32, prompt: false)
-        cache.offset = 14
-        let context = decoder.context(
-            cache: cache, tokens: MLXArray([Int32(6), Int32(6)]).reshaped(1, 2), length: 2,
-            dtype: .float32, prompt: true)
-        XCTAssertFalse(context.decode)
-        XCTAssertEqual(cache.dashState.prompt?.ids, Self.prompt + [5, 6, 6])
+        let config = try unlimitedConfiguration(sparse: Self.modelSparseJSON, numLayers: 2)
+        let dash = try XCTUnwrap(config.dash)
+        let model = withRandomState(MLXRandom.RandomState(seed: 1)) {
+            TextModel(config.textConfiguration, dash: dash)
+        }
+        let caches = try XCTUnwrap(model.dash).makeCaches(layers: model.layers.count)
+
+        func tokens(_ ids: [Int]) -> MLXArray {
+            MLXArray(ids.map(Int32.init)).reshaped(1, -1)
+        }
+
+        func prefill(_ ids: [Int], cache: [KVCache]) throws -> MLXArray {
+            let input = tokens(ids)
+            let hidden = try DeepseekOCRShared.prefill(
+                model.embedTokens(input), tokens: input, languageModel: model, cache: cache,
+                prefill: .init(stepSize: 4, chunking: .remainder))
+            // Use the tied output projection before DeepseekOCRShared.logits casts to bfloat16.
+            let logits = model.embedTokens.asLinear(hidden)
+            eval(logits, cache)
+            return logits
+        }
+
+        _ = try prefill(Self.prompt, cache: caches)
+        let decoded = [5, 6, 5]
+        for token in decoded {
+            let hidden = model(tokens([token]), cache: caches)
+            eval(hidden, caches)
+        }
+        XCTAssertEqual(caches.map(\.offset), [16, 16])
+        let copied = caches.map { $0.copy() }
+
+        let suffix = [4, 7, 9, 9, 9, 9, 6]
+        let originalLogits = try prefill(suffix, cache: caches)
+        let copiedLogits = try prefill(suffix, cache: copied)
+        for cache in [caches, copied] {
+            let first = try XCTUnwrap(cache.first as? DashKVCache)
+            let prompt = try XCTUnwrap(first.dashState.prompt)
+            let coords = try XCTUnwrap(prompt.coords)
+            XCTAssertEqual(prompt.ids, Self.prompt + decoded + suffix)
+            // mlx-vlm 0.8.0 language.py rebuild on these same ids, using dash.py's PromptPages.
+            XCTAssertEqual(
+                coords.tok, [0, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 1, 2, 3, 4, 1])
+            XCTAssertEqual(
+                coords.page, [0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 0])
+            XCTAssertEqual(cache.map(\.offset), [23, 23])
+        }
+        XCTAssertEqual(originalLogits.shape, [1, 1, 32])
+        XCTAssertEqual(copiedLogits.shape, originalLogits.shape)
+        XCTAssertEqual(originalLogits.dtype, .float32)
+        XCTAssertEqual(copiedLogits.dtype, .float32)
+        let reference = originalLogits.asArray(Float.self)
+        XCTAssertTrue(reference.allSatisfy(\.isFinite))
+        assertEqual(copiedLogits, reference)
     }
 
     /// A chunked prefill announces the whole prompt first; later chunks keep its pages.
@@ -474,21 +511,22 @@ final class UnlimitedOCR2Tests: XCTestCase {
     }
 
     private func unlimitedConfiguration(
-        sparse: String?, attentionHeads: Int = 2, ropeScaling: String = "null"
+        sparse: String?, attentionHeads: Int = 2, ropeScaling: String = "null", numLayers: Int = 1
     ) throws -> DeepseekOCRConfiguration {
         try JSONDecoder().decode(
             DeepseekOCRConfiguration.self,
             from: configurationData(
-                sparse: sparse, attentionHeads: attentionHeads, ropeScaling: ropeScaling))
+                sparse: sparse, attentionHeads: attentionHeads, ropeScaling: ropeScaling,
+                numLayers: numLayers))
     }
 
     private func configurationData(
-        sparse: String?, attentionHeads: Int = 2, ropeScaling: String = "null"
+        sparse: String?, attentionHeads: Int = 2, ropeScaling: String = "null", numLayers: Int = 1
     ) -> Data {
         let json = """
             {"model_type": "unlimited-ocr", "vision_config": {},
              "language_config": {"vocab_size": 32, "hidden_size": 16, "intermediate_size": 32,
-              "num_hidden_layers": 1, "num_attention_heads": \(attentionHeads),
+              "num_hidden_layers": \(numLayers), "num_attention_heads": \(attentionHeads),
               "num_key_value_heads": 2, "rope_scaling": \(ropeScaling)}
              \(sparse.map { ", \"sparse_attention_config\": \($0)" } ?? "")}
             """
