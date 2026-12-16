@@ -16,7 +16,7 @@ private let blockCapacityStep = 64
 // MARK: - Configuration
 
 /// The `sparse_attention_config` of an Unlimited-OCR-2 pack.
-public struct DashConfiguration: Decodable, Sendable {
+struct DashConfiguration: Decodable, Sendable {
     let trainingStage: String?
     let useSparseAttention: Bool?
     let indexDim: Int?
@@ -67,9 +67,9 @@ public struct DashConfiguration: Decodable, Sendable {
         case ropePageMod = "sparse_rope_page_mod"
     }
 
-    /// `is_dash_config`: the DASH inference path applies only to `training_stage: dash` with
-    /// `use_sparse_attention` on; any other sparse config runs as Unlimited-OCR.
-    public var isDash: Bool { trainingStage == "dash" && useSparseAttention == true }
+    /// Matches mlx-vlm's `is_dash_config` predicate. Configuration validation handles
+    /// checkpoints that select the DASH stage with sparse attention disabled.
+    var isDash: Bool { trainingStage == "dash" && useSparseAttention == true }
 }
 
 /// Inference knobs, `DashParams.from_config`.
@@ -378,7 +378,7 @@ final class DashPromptPages {
 }
 
 /// Prompt metadata and decode position shared by every layer's cache (`DashState`).
-final class DashState: @unchecked Sendable {
+final class DashState {
     let params: DashParams
     var prompt: DashPromptPages?
     var page: MLXArray?
