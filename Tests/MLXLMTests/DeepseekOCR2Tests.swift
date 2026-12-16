@@ -53,7 +53,10 @@ final class DeepseekOCR2Tests: XCTestCase {
             let rebuilt = model.encoderAttentionConstantsForTesting(
                 imageTokens: imageTokens, useCache: false)
             let length = imageTokens + queryCount
-            XCTAssertEqual(selected.mask.shape, [1, 1, length, length])
+            let referenceMask = DeepseekOCR2.mixedAttentionMaskForTesting(
+                imageTokens: imageTokens, queries: queryCount
+            ).asType(.float32)[.newAxis, .newAxis]
+            XCTAssertTrue(arrayEqual(selected.mask, referenceMask).item(Bool.self))
             XCTAssertEqual(selected.cos.shape, [length, 64])
             XCTAssertEqual(selected.sin.shape, [length, 64])
             for (first, second, fresh) in [
