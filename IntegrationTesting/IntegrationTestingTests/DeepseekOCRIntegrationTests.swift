@@ -6,6 +6,7 @@ import HuggingFace
 import IntegrationTestHelpers
 import MLX
 import MLXHuggingFace
+import MLXNN
 import MLXVLM
 import Testing
 import Tokenizers
