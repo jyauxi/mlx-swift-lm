@@ -129,6 +129,20 @@ public struct DeepseekOCRConfiguration: Decodable, Sendable {
             }
         }
 
+        /// Only DASH consumes YaRN here. Legacy checkpoints may carry unused scaling settings.
+        static func validateDashRoPEScaling(in container: KeyedDecodingContainer<CodingKeys>) throws
+        {
+            guard
+                let scaling = try? container.nestedContainer(
+                    keyedBy: RopeScaling.CodingKeys.self, forKey: .ropeScaling)
+            else { return }
+            let ropeType = try? scaling.decodeIfPresent(String.self, forKey: .ropeType)
+            let type = try? scaling.decodeIfPresent(String.self, forKey: .type)
+            if (ropeType ?? type) == "yarn" {
+                _ = try scaling.decode(Double.self, forKey: .factor)
+            }
+        }
+
         enum CodingKeys: String, CodingKey {
             case vocabSize = "vocab_size"
             case hiddenSize = "hidden_size"
@@ -255,11 +269,14 @@ public struct DeepseekOCRConfiguration: Decodable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.visionConfiguration = try container.decode(
             VisionConfiguration.self, forKey: .visionConfiguration)
+        let textKey: CodingKeys
         if let text = try container.decodeIfPresent(
             TextConfiguration.self, forKey: .textConfiguration)
         {
+            textKey = .textConfiguration
             self.textConfiguration = text
         } else {
+            textKey = .languageConfiguration
             self.textConfiguration = try container.decode(
                 TextConfiguration.self, forKey: .languageConfiguration)
         }
@@ -279,6 +296,9 @@ public struct DeepseekOCRConfiguration: Decodable, Sendable {
             guard textConfiguration.numAttentionHeads >= 1 else {
                 throw VLMError.processing("Unlimited-OCR-2: num_attention_heads must be at least 1")
             }
+            try TextConfiguration.validateDashRoPEScaling(
+                in: container.nestedContainer(
+                    keyedBy: TextConfiguration.CodingKeys.self, forKey: textKey))
             let headDim = textConfiguration.hiddenSize / textConfiguration.numAttentionHeads
             let params = try DashParams(
                 sparse, numLayers: textConfiguration.numHiddenLayers, headDim: headDim)

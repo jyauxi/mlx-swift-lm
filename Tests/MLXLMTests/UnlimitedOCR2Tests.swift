@@ -376,6 +376,28 @@ final class UnlimitedOCR2Tests: XCTestCase {
         }
     }
 
+    func testDashRejectsYaRNWithoutFactor() {
+        for key in ["type", "rope_type"] {
+            XCTAssertThrowsError(
+                try unlimitedConfiguration(
+                    sparse: Self.modelSparseJSON, ropeScaling: "{\"\(key)\": \"yarn\"}")
+            ) { error in
+                guard case DecodingError.keyNotFound(let key, _) = error else {
+                    return XCTFail("Expected the missing factor, got \(error)")
+                }
+                XCTAssertEqual(key.stringValue, "factor")
+            }
+        }
+    }
+
+    func testOtherRopeScalingStillDecodesWithoutFactor() throws {
+        let nonDash = try unlimitedConfiguration(sparse: nil, ropeScaling: #"{"type": "yarn"}"#)
+        XCTAssertNil(nonDash.textConfiguration.ropeScaling)
+        let dash = try unlimitedConfiguration(
+            sparse: Self.modelSparseJSON, ropeScaling: #"{"rope_type": "linear"}"#)
+        XCTAssertNil(dash.textConfiguration.ropeScaling)
+    }
+
     func testDashWithoutSparseAttentionIsRefusedOnDirectConstruction() {
         XCTAssertThrowsError(
             try UnlimitedOCR(unlimitedConfiguration(sparse: Self.disabledSparseJSON))
