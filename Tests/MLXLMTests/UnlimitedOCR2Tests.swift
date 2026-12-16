@@ -270,6 +270,38 @@ final class UnlimitedOCR2Tests: XCTestCase {
         XCTAssertTrue(caches.allSatisfy { !$0.isTrimmable })
     }
 
+    func testDashAffineKVCacheCompatibility() throws {
+        let model = UnlimitedOCR(try unlimitedConfiguration(sparse: Self.modelSparseJSON))
+        let text = LMInput.Text(tokens: MLXArray([Int32(0), 5, 6]).reshaped(1, 3))
+
+        func assertRemainsFullPrecision(_ parameters: GenerateParameters) throws {
+            var iterator = try TokenIterator(
+                input: .init(text: text), model: model, parameters: parameters)
+            XCTAssertNotNil(iterator.next())
+            XCTAssertEqual(iterator.cache.count, 1)
+            XCTAssertTrue(iterator.cache.first is DashKVCache)
+        }
+
+        // Legacy kvBits uses allowPartial. Request the same affine format with each typed policy.
+        try assertRemainsFullPrecision(.init(maxTokens: 1, kvBits: 8))
+        let strategy = KVCacheConfiguration.Strategy.affine(try .init(bits: 8, groupSize: 64))
+        try assertRemainsFullPrecision(
+            .init(maxTokens: 1, kvCache: .init(strategy: strategy, compatibility: .allowPartial)))
+        for policy: KVCacheConfiguration.CompatibilityPolicy in [
+            .requireAtLeastOneLayer, .requireAllLayers,
+        ] {
+            XCTAssertThrowsError(
+                try TokenIterator(
+                    input: .init(text: text), model: model,
+                    parameters: .init(
+                        maxTokens: 1, kvCache: .init(strategy: strategy, compatibility: policy)))
+            ) { error in
+                XCTAssertEqual(
+                    error as? KVCacheConfigurationError, .noCompatibleLayers(strategy: .affine))
+            }
+        }
+    }
+
     func testDashModelSanitizeConsumesPerExpertWeightsWhenStacking() throws {
         let model = UnlimitedOCR(try unlimitedConfiguration(sparse: Self.modelSparseJSON))
         let key = "model.layers.0.mlp.experts.0.gate_proj.weight"
