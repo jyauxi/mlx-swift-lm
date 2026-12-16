@@ -559,8 +559,9 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
     /// DeepSeek-OCR default gundam tiling cap (`max_num=9`).
     public static let deepseekMaxNumTiles = 9
 
-    /// `UserInput.additionalContext` key overriding the pack's gundam tile cap (Int, at least 1;
-    /// DeepSeek-OCR's grid still takes 2 tiles at least).
+    /// `UserInput.additionalContext` key overriding the pack's gundam tile cap. Accepts an integer
+    /// or an integer string. The minimum is 2 for DeepSeek-OCR and Unlimited-OCR and 1 for
+    /// DeepSeek-OCR-2.
     public static let maxNumTilesContextKey = "deepseekocr_max_num_tiles"
 
     @_spi(Testing)
@@ -597,15 +598,21 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
         return mode
     }
 
-    /// Resolves gundam `max_num` from ``maxNumTilesContextKey``, falling back to `default`.
+    /// Resolves gundam `max_num` for lattice tiling. Missing values and values below 2 use `default`.
     public static func maxNumTiles(
         from additionalContext: [String: any Sendable]?, default fallback: Int = deepseekMaxNumTiles
     ) -> Int {
-        if let value = additionalContext?[maxNumTilesContextKey] as? Int, value >= 1 {
+        maxNumTiles(from: additionalContext, default: fallback, minimum: 2)
+    }
+
+    private static func maxNumTiles(
+        from additionalContext: [String: any Sendable]?, default fallback: Int, minimum: Int
+    ) -> Int {
+        if let value = additionalContext?[maxNumTilesContextKey] as? Int, value >= minimum {
             return value
         }
         if let raw = additionalContext?[maxNumTilesContextKey] as? String,
-            let value = Int(raw), value >= 1
+            let value = Int(raw), value >= minimum
         {
             return value
         }
@@ -966,7 +973,8 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
 
         let mode = promptMode(from: input)
         let maxNumTiles = Self.maxNumTiles(
-            from: input.additionalContext, default: defaultMaxNumTiles)
+            from: input.additionalContext, default: defaultMaxNumTiles,
+            minimum: tiling == .flat ? 1 : 2)
         // Unlimited multipage/PDF base mode pads each page to 1024² (273 tokens).
         // Single-page DeepSeek `MODE=base` stays 640², matching the Python
         // reference — widening it here would change single-page output.

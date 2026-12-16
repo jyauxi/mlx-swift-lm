@@ -366,6 +366,26 @@ final class DeepseekOCRProcessorTests: XCTestCase {
         XCTAssertEqual(unlimitedCapped.localCrops.shape[0], 9)
     }
 
+    func testSingleTileCapIsOnlyHonoredByOCR2() async throws {
+        let page = makeSolidImage(width: 200, height: 800, color: .gray)
+        let processors: [(name: String, processor: DeepseekOCRProcessor, tiles: Int)] = [
+            ("DeepSeek-OCR", try makeProcessor(), 4),
+            ("Unlimited-OCR", try makeUnlimitedProcessor(), 4),
+            ("DeepSeek-OCR-2", try makeOCR2Processor(), 1),
+        ]
+        for cap in [1 as any Sendable, "1" as any Sendable] {
+            let context = [DeepseekOCRProcessor.maxNumTilesContextKey: cap]
+            XCTAssertEqual(DeepseekOCRProcessor.maxNumTiles(from: context), 9)
+
+            let input = UserInput(
+                prompt: "document parsing.", images: [.ciImage(page)], additionalContext: context)
+            for (name, processor, tiles) in processors {
+                let prepared = try await processor.internalPrepare(input: input)
+                XCTAssertEqual(prepared.localCrops.shape[0], tiles, "\(name), cap: \(type(of: cap))")
+            }
+        }
+    }
+
     func testPrepareRejectsVideoInputInsteadOfDroppingIt() async throws {
         let processor = try makeProcessor()
         let input = UserInput(
