@@ -142,9 +142,8 @@ private enum OCR2Encoder {
         }
     }
 
-    /// `rotate_half` RoPE with cos and sin computed in float32 and rounded to the activation
-    /// dtype, as `Qwen2RotaryEmbedding` does.
-    static func rotary(positions: Int, headDim: Int, base: Float, dtype: DType)
+    /// `rotate_half` RoPE with cos and sin computed in float32, as in `Qwen2RotaryEmbedding`.
+    static func rotary(positions: Int, headDim: Int, base: Float)
         -> (MLXArray, MLXArray)
     {
         let exponents =
@@ -153,7 +152,7 @@ private enum OCR2Encoder {
         let freqs =
             MLXArray(0 ..< positions).asType(.float32)[0..., .newAxis] * invFreq[.newAxis, 0...]
         let emb = concatenated([freqs, freqs], axis: -1)
-        return (cos(emb).asType(dtype), sin(emb).asType(dtype))
+        return (cos(emb), sin(emb))
     }
 
     static func rotateHalf(_ x: MLXArray) -> MLXArray {
@@ -243,10 +242,31 @@ private enum OCR2Encoder {
         }
     }
 
+    // Keep the arrays in a struct so Module reflection leaves them out of the checkpoint.
+    struct AttentionConstants {
+        let mask: MLXArray
+        let cos: MLXArray
+        let sin: MLXArray
+
+        init(
+            imageTokens: Int, queryCount: Int,
+            config: DeepseekOCR2Configuration.EncoderConfiguration
+        ) {
+            self.mask =
+                mixedAttentionMask(imageTokens: imageTokens, queries: queryCount)[
+                    .newAxis, .newAxis]
+            (self.cos, self.sin) = rotary(
+                positions: imageTokens + queryCount, headDim: config.dim / config.heads,
+                base: config.ropeTheta)
+        }
+    }
+
     /// `Qwen2Decoder2Encoder`: the SAM tokens followed by learnable queries run through Qwen2
     /// layers; only the query outputs are kept.
     final class Decoder2Encoder: Module {
         let config: DeepseekOCR2Configuration.EncoderConfiguration
+        private let globalAttention: AttentionConstants
+        private let tileAttention: AttentionConstants
         @ModuleInfo(key: "layers") var layers: [Layer]
         @ModuleInfo(key: "norm") var norm: RMSNorm
         /// 256 queries for the 1024² global view (16 × 16 SAM tokens).
@@ -256,6 +276,15 @@ private enum OCR2Encoder {
 
         init(_ config: DeepseekOCR2Configuration.EncoderConfiguration) {
             self.config = config
+            let globalAttention = AttentionConstants(
+                imageTokens: 256, queryCount: 256, config: config)
+            let tileAttention = AttentionConstants(
+                imageTokens: 144, queryCount: 144, config: config)
+            self.globalAttention = globalAttention
+            self.tileAttention = tileAttention
+            eval(
+                globalAttention.mask, globalAttention.cos, globalAttention.sin,
+                tileAttention.mask, tileAttention.cos, tileAttention.sin)
             self._layers.wrappedValue = (0 ..< config.layers).map { _ in Layer(config) }
             self._norm.wrappedValue = RMSNorm(dimensions: config.dim, eps: config.rmsNormEps)
             self._query1024.wrappedValue = zeros([256, config.dim])
@@ -268,6 +297,15 @@ private enum OCR2Encoder {
             imageTokens == 144 ? query768 : query1024
         }
 
+        func attentionConstants(imageTokens: Int, queryCount: Int) -> AttentionConstants {
+            switch (imageTokens, queryCount) {
+            case (144, 144): tileAttention
+            case (256, 256): globalAttention
+            default:
+                AttentionConstants(imageTokens: imageTokens, queryCount: queryCount, config: config)
+            }
+        }
+
         func callAsFunction(_ samFeatures: MLXArray) -> MLXArray {
             let batch = samFeatures.dim(0)
             let image = samFeatures.reshaped(batch, -1, config.dim)
@@ -278,11 +316,10 @@ private enum OCR2Encoder {
                 [image, broadcast(query[.newAxis], to: [batch, queryCount, config.dim])], axis: 1)
             let length = hidden.dim(1)
 
-            let mask = mixedAttentionMask(imageTokens: imageTokens, queries: queryCount)
-                .asType(hidden.dtype)[.newAxis, .newAxis]
-            let (cos, sin) = OCR2Encoder.rotary(
-                positions: length, headDim: config.dim / config.heads, base: config.ropeTheta,
-                dtype: hidden.dtype)
+            let constants = attentionConstants(imageTokens: imageTokens, queryCount: queryCount)
+            let mask = constants.mask.asType(hidden.dtype)
+            let cos = constants.cos.asType(hidden.dtype)
+            let sin = constants.sin.asType(hidden.dtype)
             for layer in layers {
                 hidden = layer(hidden, mask: mask, cos: cos, sin: sin)
             }
@@ -496,6 +533,19 @@ public class DeepseekOCR2: Module, VLMModel, KVCacheDimensionProvider {
     @_spi(Testing)
     public func encoderQueriesForTesting(imageTokens: Int) -> MLXArray {
         visionModel.encoder.queries(forImageTokens: imageTokens)
+    }
+
+    func encoderAttentionConstantsForTesting(imageTokens: Int, useCache: Bool)
+        -> (mask: MLXArray, cos: MLXArray, sin: MLXArray)
+    {
+        let encoder = visionModel.encoder
+        let queryCount = encoder.queries(forImageTokens: imageTokens).dim(0)
+        let constants =
+            useCache
+            ? encoder.attentionConstants(imageTokens: imageTokens, queryCount: queryCount)
+            : OCR2Encoder.AttentionConstants(
+                imageTokens: imageTokens, queryCount: queryCount, config: encoder.config)
+        return (constants.mask, constants.cos, constants.sin)
     }
 
     @_spi(Testing)

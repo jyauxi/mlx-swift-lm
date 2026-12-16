@@ -43,6 +43,31 @@ final class DeepseekOCR2Tests: XCTestCase {
             "mlx-vlm falls back to query_1024 for any other count")
     }
 
+    func testEncoderCachesStandardAttentionConstantsAndRebuildsOtherShapes() throws {
+        let model = try makeModel()
+        for (imageTokens, queryCount) in [(144, 144), (256, 256), (16, 256)] {
+            let selected = model.encoderAttentionConstantsForTesting(
+                imageTokens: imageTokens, useCache: true)
+            let selectedAgain = model.encoderAttentionConstantsForTesting(
+                imageTokens: imageTokens, useCache: true)
+            let rebuilt = model.encoderAttentionConstantsForTesting(
+                imageTokens: imageTokens, useCache: false)
+            let length = imageTokens + queryCount
+            XCTAssertEqual(selected.mask.shape, [1, 1, length, length])
+            XCTAssertEqual(selected.cos.shape, [length, 64])
+            XCTAssertEqual(selected.sin.shape, [length, 64])
+            for (first, second, fresh) in [
+                (selected.mask, selectedAgain.mask, rebuilt.mask),
+                (selected.cos, selectedAgain.cos, rebuilt.cos),
+                (selected.sin, selectedAgain.sin, rebuilt.sin),
+            ] {
+                XCTAssertEqual(first.dtype, .float32)
+                XCTAssertEqual(first === second, imageTokens == queryCount)
+                XCTAssertTrue(arrayEqual(first, fresh).item(Bool.self))
+            }
+        }
+    }
+
     /// SAM's `net_3` emits 896 channels for DeepSeek-OCR-2 (1024 for DeepSeek-OCR), and a
     /// view comes out of the projector as decoder-width features, one per query.
     func testViewRunsSAMAt896ChannelsThroughEncoderAndProjector() throws {
