@@ -119,7 +119,9 @@ private func pickSchema() throws -> GenerationSchema {
 private func pick(with model: MLXLanguageModel) async throws -> String {
     let session = LanguageModelSession(model: model, instructions: nil)
     let response = try await session.respond(
-        to: "Pick a key.", schema: try pickSchema(), includeSchemaInPrompt: false)
+        to: "Pick a key.", schema: try pickSchema(), includeSchemaInPrompt: false,
+        // Guided generation follows the request's sampling; the likeliest token is what is compared.
+        options: GenerationOptions(temperature: 0))
     return try response.content.value(String.self, forProperty: "key")
 }
 
