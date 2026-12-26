@@ -204,7 +204,9 @@ func convertParameterValue(
     // A union parameters root declares the property once per branch that has it.
     let schema: [String: any Sendable] =
         candidates.count == 1 ? candidates[0] : ["anyOf": candidates]
-    return ToolArgumentNormalization.normalize(.string(value), schema: schema).sendableValue
+    return ToolArgumentNormalization.normalize(
+        .string(value), schema: schema, defs: parameters["$defs"] as? [String: any Sendable]
+    ).sendableValue
 }
 
 // MARK: - String Utilities
