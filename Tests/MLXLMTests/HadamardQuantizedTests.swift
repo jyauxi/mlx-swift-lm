@@ -81,6 +81,46 @@ final class HadamardQuantizedTests: XCTestCase {
         assertClose(rotation.inverse(rotated, signs: signs), x, rtol: 1e-2, atol: 1e-2)
     }
 
+    /// Blocks of 8 share a simdgroup, 32 and 256 fill one, 1024 and 4096 exchange slices.
+    /// Larger blocks are valid and use ops.
+    func testKernelMatchesTheOpsTransformForEveryBlockLayout() {
+        let largest = SignedBlockHadamard.maximumKernelBlockSize
+        XCTAssertTrue(SignedBlockHadamard.isValidBlockSize(2 * largest))
+        for block in [8, 32, 256, 1024, largest, 2 * largest] {
+            let rotation = SignedBlockHadamard(blockSize: block)
+            let signs = Self.signs(3 * block)
+            for dtype in [DType.float32, .float16, .bfloat16] {
+                let x = Self.values([5, 3 * block]).asType(dtype)
+                let tolerance = dtype == .float32 ? 1e-5 : dtype == .float16 ? 2e-3 : 1e-2
+                let message = "block \(block) \(dtype)"
+
+                let forward = rotation.forward(x, signs: signs, useKernel: true)
+                XCTAssertEqual(forward.dtype, dtype, message)
+                assertClose(
+                    forward.asType(.float32),
+                    rotation.forward(x, signs: signs).asType(.float32),
+                    rtol: tolerance, atol: tolerance, message)
+                assertClose(
+                    rotation.inverse(x, signs: signs, useKernel: true).asType(.float32),
+                    rotation.inverse(x, signs: signs).asType(.float32),
+                    rtol: tolerance, atol: tolerance, message)
+            }
+        }
+    }
+
+    /// The kernel has no gradient, so the rotation uses differentiable ops unless asked.
+    func testRotationIsDifferentiableByDefault() {
+        let rotation = SignedBlockHadamard(blockSize: 64)
+        let signs = Self.signs(128)
+        let x = Self.values([2, 128])
+        let cotangent = Self.values([2, 128], phase: 1)
+        let forward = grad { (rotation.forward($0, signs: signs) * cotangent).sum() }(x)
+        let inverse = grad { (rotation.inverse($0, signs: signs) * cotangent).sum() }(x)
+        // R is orthogonal, so each direction's gradient is the other direction.
+        assertClose(forward, rotation.inverse(cotangent, signs: signs), rtol: 1e-5, atol: 1e-5)
+        assertClose(inverse, rotation.forward(cotangent, signs: signs), rtol: 1e-5, atol: 1e-5)
+    }
+
     // MARK: - Layers
 
     func testLinearRotatesTheInputBeforeThePackedMatmul() {
@@ -114,6 +154,32 @@ final class HadamardQuantizedTests: XCTestCase {
         XCTAssertFalse(layer(x).allClose(unrotated, rtol: 1e-2, atol: 1e-2).item(Bool.self))
     }
 
+    /// The kernel has no gradient, so a layer in training rotates with differentiable ops.
+    func testLinearInTrainingDifferentiatesThroughTheRotation() {
+        let (inputs, outputs, groupSize, bits) = (512, 8, 32, 2)
+        let rotation = SignedBlockHadamard(blockSize: 256)
+        let (weight, scales, biases) = quantized(
+            Self.values([outputs, inputs]), groupSize: groupSize, bits: bits)
+        let signs = Self.signs(inputs)
+        let layer = HadamardQuantizedLinear(
+            weight: weight, scales: scales, biases: biases, signs: signs,
+            groupSize: groupSize, bits: bits, rotation: rotation)
+        let x = Self.values([2, inputs], phase: 1)
+
+        layer.train(true)
+        let training = layer(x)
+        let gradient = grad { layer($0).sum() }(x)
+        let dequantizedWeight = dequantized(
+            weight, scales: scales, biases: biases, groupSize: groupSize, bits: bits)
+        let expected = rotation.inverse(
+            broadcast(dequantizedWeight.sum(axis: 0), to: x.shape), signs: signs,
+            useKernel: false)
+        assertClose(gradient, expected, rtol: 1e-3, atol: 1e-3)
+
+        layer.train(false)
+        assertClose(layer(x), training)
+    }
+
     func testEmbeddingUnrotatesRowsAndRotatesForTheHead() {
         let (count, dimensions, groupSize, bits) = (16, 64, 32, 2)
         let rotation = SignedBlockHadamard(blockSize: 32)
@@ -140,6 +206,61 @@ final class HadamardQuantizedTests: XCTestCase {
             rotation.forward(x, signs: signs), weight, scales: scales, biases: biases,
             transpose: true, groupSize: groupSize, bits: bits)
         assertClose(layer.asLinear(x), expectedLogits)
+    }
+
+    /// The kernel runs only on the GPU, so inference on the CPU rotates with ops.
+    func testInferenceRotatesOnTheCPU() {
+        let (count, dimensions, groupSize, bits) = (16, 64, 32, 4)
+        let rotation = SignedBlockHadamard(blockSize: 64)
+        let signs = Self.signs(dimensions)
+        let (weight, scales, biases) = quantized(
+            Self.values([8, dimensions]), groupSize: groupSize, bits: bits)
+        let linear = HadamardQuantizedLinear(
+            weight: weight, scales: scales, biases: biases, signs: signs,
+            groupSize: groupSize, bits: bits, rotation: rotation)
+        let embedding = HadamardQuantizedEmbedding(
+            replacing: Embedding(weight: Self.values([count, dimensions])), groupSize: groupSize,
+            bits: bits, rotation: rotation)
+        embedding.update(parameters: ModuleParameters.unflattened(["signs": signs]))
+        linear.train(false)
+        embedding.train(false)
+        let ids = MLXArray([3, 5, 1])
+        let x = Self.values([3, dimensions], phase: 1)
+
+        func outputs() -> [MLXArray] {
+            let values = [linear(x), embedding(ids), embedding.asLinear(x)]
+            eval(values)
+            return values
+        }
+        let gpu = outputs()
+        let cpu = Device.withDefaultDevice(.cpu) { outputs() }
+        for (actual, expected) in zip(cpu, gpu) {
+            assertClose(actual, expected, rtol: 1e-3, atol: 1e-3)
+        }
+    }
+
+    /// The ops path returns an empty input as the kernel does; `hadamardTransform` would trap.
+    func testEmptyInputRotatesToAnEmptyResultOnEveryPath() {
+        let rotation = SignedBlockHadamard(blockSize: 64)
+        let signs = Self.signs(64)
+        for shape in [[0, 64], [2, 0, 64]] {
+            let x = MLXArray.zeros(shape, dtype: .float16)
+            func rotated(useKernel: Bool) -> [MLXArray] {
+                let values = [
+                    rotation.forward(x, signs: signs, useKernel: useKernel),
+                    rotation.inverse(x, signs: signs, useKernel: useKernel),
+                ]
+                eval(values)
+                return values
+            }
+            let results =
+                rotated(useKernel: true) + rotated(useKernel: false)
+                + Device.withDefaultDevice(.cpu) { rotated(useKernel: true) }
+            for result in results {
+                XCTAssertEqual(result.shape, shape)
+                XCTAssertEqual(result.dtype, .float16)
+            }
+        }
     }
 
     // MARK: - Substitution
