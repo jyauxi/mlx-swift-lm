@@ -1099,9 +1099,15 @@ extension NemotronHModel {
 
     /// Nemotron 3 and 3.5 templates open `<think>` in the generation prompt unless
     /// `enable_thinking` is false. Their tokenizers don't mark `<think>` as special.
+    ///
+    /// A thinking budget closes the span and adds nothing else. Over 42 forced cuts on
+    /// `Nemotron-Labs-Cascade-3-30B-A3B-MLX-4bit` that produced an answer every time, and
+    /// forcing a short sentence first changed nothing. Only that checkpoint was measured,
+    /// while the declaration covers every `nemotron_h` and `nemotron_h_puzzle` model.
     public var reasoningConfig: ReasoningConfig? {
         ReasoningConfig(
             startDelimiter: "<think>", endDelimiter: "</think>",
-            promptStrategy: .templateFlag(key: "enable_thinking", defaultOn: true))
+            promptStrategy: .templateFlag(key: "enable_thinking", defaultOn: true),
+            budgetTransition: .immediate)
     }
 }
