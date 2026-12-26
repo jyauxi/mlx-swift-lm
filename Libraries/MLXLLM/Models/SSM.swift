@@ -121,9 +121,10 @@ func ssmUpdateKernel(
 public func segsum(_ x: MLXArray, mask: MLXArray? = nil) -> MLXArray {
     let l = x.dim(-1)
     var x = x
+    // (B, L) -> (B, 1, L), so both uses below broadcast across the heads of x.
+    let mask = mask.map { MLX.expandedDimensions($0, axis: 1) }
 
-    if let mask = mask {
-        let mask = MLX.expandedDimensions(mask, axis: 1)
+    if let mask {
         x = x * mask
     }
 
@@ -162,7 +163,11 @@ public func ssmAttn(
     let dt = computeDt(dt, dtBias, timeStepLimit)
     let repeats = h / g
     let A = -MLX.exp(ALog).asType(dt.dtype)
-    let dtA = dt * A.reshaped(1, 1, -1)
+    var dtA = dt * A.reshaped(1, 1, -1)
+    if let mask {
+        // A masked step must not decay the state.
+        dtA = dtA * mask[.ellipsis, .newAxis]
+    }
     let dtx = dt.reshaped(b, l, h, 1) * x
 
     func stepForward(
