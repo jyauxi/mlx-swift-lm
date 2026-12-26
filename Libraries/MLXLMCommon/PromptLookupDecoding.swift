@@ -111,6 +111,9 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
     private var finished = false
     private var telemetry = SpeculativeDecodingTelemetry()
 
+    /// The malformed-logits failure that ended generation, if any.
+    var tokenSelectionFailure: TokenSelectionError? { base.tokenSelectionFailure }
+
     public private(set) var tokenCount = 0
     public var maxTokens: Int? { base.maxTokens }
     public var state: LMOutput.State? { base.state }
@@ -201,6 +204,7 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
             return nil
         }
         if pendingIndex == pending.count {
+            if tokenSelectionFailure != nil { return nil }
             // Conversion may replace cache leaves and invalidate their restore points.
             if rewind.defersCompression { base.kvCachePlan.apply(to: cacheStorage) }
             pending.removeAll(keepingCapacity: true)
@@ -294,7 +298,35 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
         return offsets.min().map { start + 1 - $0 } ?? .max
     }
 
+    /// Verifies the proposal against the target.
+    ///
+    /// Malformed logits stop the pass before any of its tokens is returned and are recorded in
+    /// ``tokenSelectionFailure``.
     private mutating func verify(_ pass: Pass, indexedCurrent: Bool) {
+        let previousState = base.state
+        do {
+            try checkedVerify(pass, indexedCurrent: indexedCurrent)
+        } catch {
+            base.tokenSelectionFailure = error
+            // Undo the pass: `finish()` needs a cache with no open round.
+            switch pass {
+            case .staged(let round):
+                if cacheStorage.roundIsOpen { cacheStorage.rollback(round) }
+            case .replayed(let checkpoint, _):
+                _ = cacheStorage.restore(checkpoint)
+            }
+            base.state = previousState
+            pending.removeAll(keepingCapacity: true)
+            pendingProbabilities.removeAll(keepingCapacity: true)
+            committedPending = 0
+            rewind = .trim
+            knownToken = nil
+        }
+    }
+
+    private mutating func checkedVerify(
+        _ pass: Pass, indexedCurrent: Bool
+    ) throws(TokenSelectionError) {
         let current = base.y.tokens
         let input = LMInput.Text(tokens: concatenated([current, MLXArray(proposal)]))
         let result: LMOutput
@@ -306,6 +338,8 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
             cacheStorage.commitProcessedTokens(proposal.count + 1)
         }
         base.state = result.state
+        // Both verification branches read every position of the pass.
+        try TokenSelectionError.validate(result.logits, positions: proposal.count + 1)
         let accepted: Int
         let correction: Int
         pendingProbabilities.append(base.deferredLogProbabilities)
@@ -330,7 +364,7 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
             var final = 0
             for position in 0 ... proposal.count {
                 let logits = result.logits[0..., position ... position, 0...]
-                let sampled = base.convertToToken(logits: logits)
+                let sampled = try base.convertToToken(logits: logits)
                 eval(sampled)
                 final = sampled.item(Int.self)
                 guard position < proposal.count, final == proposal[position] else { break }
@@ -358,7 +392,7 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
             pendingProbabilities.append(base.deferredLogProbabilities)
             lookup?.index.append(correction)
             let output = replay(pending[...], from: checkpoint, state: state)
-            base.y = .init(tokens: base.convertToToken(logits: output.logits))
+            base.y = .init(tokens: try base.convertToToken(logits: output.logits))
             knownToken = nil
             rewind = .replay(checkpoint, pending, state)
         }
@@ -457,6 +491,8 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
         if speculativePending { telemetry.discardGeneratedToken() }
     }
 }
+
+extension PromptLookupTokenIterator: TokenSelectionFailureReporting {}
 
 extension PromptLookupTokenIterator {
     /// How a verification pass keeps only the prefix of the proposal the target accepts.

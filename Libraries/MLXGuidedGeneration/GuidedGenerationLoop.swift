@@ -157,6 +157,8 @@ public enum GuidedGenerationLoop {
             modelState = result.state
             logits = result.logits
         }
+        // A failed forward pass returns an empty array; slicing it would trap in Swift.
+        try TokenSelectionError.validate(logits)
 
         try kvCachePlan.applyAndValidate(to: cacheStorage)
 
@@ -430,6 +432,7 @@ public enum GuidedGenerationLoop {
                     modelState = result.state
                     // Only need logits from the last FF token
                     if i == fedTokens.count - 1 {
+                        try TokenSelectionError.validate(result.logits)
                         logits = result.logits
                     }
                 }
@@ -458,6 +461,7 @@ public enum GuidedGenerationLoop {
                 )
                 cacheStorage.commitProcessedTokens(nextInput.cacheSequenceLength)
                 modelState = result.state
+                try TokenSelectionError.validate(result.logits)
                 logits = result.logits
 
                 // Quantize the KV cache after the forward pass, matching the

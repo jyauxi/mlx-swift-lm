@@ -1231,6 +1231,9 @@ public struct TokenIterator: TokenIteratorProtocol {
     /// Log probabilities for the token returned by the most recent ``next()`` call.
     public private(set) var lastLogProbabilities: DeferredTokenLogProbabilities?
 
+    /// The malformed-logits failure that ended generation, if any.
+    var tokenSelectionFailure: TokenSelectionError?
+
     public var tokenCount = 0
     public let maxTokens: Int?
 
@@ -1427,7 +1430,7 @@ public struct TokenIterator: TokenIteratorProtocol {
             y = tokens
 
             // evaluate the remainder of the prompt -- this primes the pump
-            let token = step(previous: y)
+            let token = try step(previous: y)
             y = .init(tokens: token)
             evaluateTokenAndLogProbabilities(y.tokens)
 
@@ -1440,7 +1443,7 @@ public struct TokenIterator: TokenIteratorProtocol {
             cacheStorage.commitProcessedTokens(inputLength)
             // carry the prefill state into decode, as step(previous:) does for later steps
             self.state = result.state
-            y = .init(tokens: convertToToken(logits: result.logits))
+            y = .init(tokens: try convertToToken(logits: result.logits))
             evaluateTokenAndLogProbabilities(y.tokens)
 
             break
@@ -1492,7 +1495,9 @@ public struct TokenIterator: TokenIteratorProtocol {
         }
     }
 
-    mutating func convertToToken(logits: MLXArray) -> MLXArray {
+    mutating func convertToToken(logits: MLXArray) throws(TokenSelectionError) -> MLXArray {
+        // A failed forward pass returns an empty array; slicing it would trap in Swift.
+        try TokenSelectionError.validate(logits)
         // process the logits (one hot array of possible tokens)
         let modelLogits = logits[0..., -1, 0...]
         let logits =
@@ -1532,7 +1537,7 @@ public struct TokenIterator: TokenIteratorProtocol {
     }
 
     /// Evaluate the next token and return the new token (y), updating cache state
-    mutating func step(previous: LMInput.Text) -> MLXArray {
+    mutating func step(previous: LMInput.Text) throws(TokenSelectionError) -> MLXArray {
         let result = withPreparedCache(cache, lengths: previous.sequenceLengths) {
             model.nextTokenLogits(
                 previous[text: .newAxis], cache: cache.isEmpty ? nil : cache, state: state)
@@ -1543,11 +1548,14 @@ public struct TokenIterator: TokenIteratorProtocol {
         // Apply dynamic cache quantization after each step
         kvCachePlan.apply(to: cacheStorage)
 
-        return convertToToken(logits: result.logits)
+        return try convertToToken(logits: result.logits)
     }
 
     mutating public func next() -> Int? {
         if let maxTokens, tokenCount >= maxTokens {
+            return nil
+        }
+        if tokenSelectionFailure != nil {
             return nil
         }
 
@@ -1561,7 +1569,13 @@ public struct TokenIterator: TokenIteratorProtocol {
             let previousLogProbabilities = deferredLogProbabilities
 
             // compute the next state and async eval the next token
-            let token = step(previous: previousY)
+            let token: MLXArray
+            do throws(TokenSelectionError) {
+                token = try step(previous: previousY)
+            } catch {
+                tokenSelectionFailure = error
+                return nil
+            }
             y = .init(tokens: token)
             // A step's cache update feeds the next token, so evaluating the token
             // settles it. Caches can also hold state outside that graph, so the
@@ -1591,6 +1605,8 @@ public struct TokenIterator: TokenIteratorProtocol {
         processor?.didEmit(token: token)
     }
 }
+
+extension TokenIterator: TokenSelectionFailureReporting {}
 
 extension TokenIterator: GenerationFinalizingTokenIterator {
     mutating func finalizeGeneration() {
@@ -1672,6 +1688,8 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
 
     // Buffer of accepted tokens from the current speculation round
     private var pendingTokens = [Int]()
+    /// The malformed-logits failure that ended generation, if any.
+    var tokenSelectionFailure: TokenSelectionError?
     /// The verifier's log probabilities for `pendingTokens`, when requested.
     private var pendingLogProbabilities = [DeferredTokenLogProbabilities]()
     private var pendingIndex = 0
@@ -1846,6 +1864,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
             prefill.progress?(total, total)
         case .logits(let result):
             mainCacheStorage.commitProcessedTokens(inputLength)
+            try TokenSelectionError.validate(result.logits)
             let modelLogits = result.logits[0..., -1, 0...]
             let logits =
                 processor?.process(logits: modelLogits, keepingInput: reportsModelLogits)
@@ -1877,6 +1896,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
             draftY = tokens
         case .logits(let result):
             draftCacheStorage.commitProcessedTokens(inputLength)
+            try TokenSelectionError.validate(result.logits)
             var logits = result.logits[0..., -1, 0...]
             logits = processor?.process(logits: logits) ?? logits
             let token = sampler.sample(logits: logits)
@@ -1888,15 +1908,28 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
         try kvCachePlan.applyAndValidate(to: draftCacheStorage)
     }
 
-    /// Run one round of speculative decoding: draft, verify, accept/reject
+    /// Run one round of speculative decoding: draft, verify, accept/reject.
+    ///
+    /// Malformed logits stop the round before any token is queued and are recorded in
+    /// ``tokenSelectionFailure``.
     mutating func speculateRound() {
+        do {
+            try checkedSpeculateRound()
+        } catch {
+            tokenSelectionFailure = error
+            pendingTokens.removeAll(keepingCapacity: true)
+            pendingLogProbabilities.removeAll(keepingCapacity: true)
+        }
+    }
+
+    private mutating func checkedSpeculateRound() throws(TokenSelectionError) {
         let remaining = maxTokens.map { $0 - tokenCount } ?? numDraftTokens
         let numDraft = Swift.min(remaining, numDraftTokens)
         guard numDraft > 0 else {
             return
         }
         guard passthroughReason == nil else {
-            plainRound()
+            try plainRound()
             return
         }
 
@@ -1916,7 +1949,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
             !mainCache.allSatisfy({ $0.isTrimmable(after: roundWidth) })
         {
             passthroughReason = "main KV cache can neither stage nor trim a speculative round"
-            plainRound()
+            try plainRound()
             return
         }
 
@@ -1929,6 +1962,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
                 draftY[text: .newAxis], cache: draftCache, state: draftState)
             draftCacheStorage.commitProcessedTokens(draftY.cacheSequenceLength)
             draftState = draftResult.state
+            try TokenSelectionError.validate(draftResult.logits)
             var draftLogits = draftResult.logits[0..., -1, 0...]
             draftLogits = draftProcessor?.process(logits: draftLogits) ?? draftLogits
             let draftToken = sampler.sample(logits: draftLogits)
@@ -1950,6 +1984,8 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
             mainCacheStorage.commitProcessedTokens(verifyInput.cacheSequenceLength)
         }
         let mainLogits = mainResult.logits
+        // Both verification branches read positions verifyStart ..< verifyStart + numDraft + 1.
+        try TokenSelectionError.validate(mainLogits, positions: verifyStart + numDraft + 1)
         let modelLogits = mainLogits[0..., verifyStart..., 0...].squeezed(axis: 0)
         state = mainResult.state
 
@@ -2051,11 +2087,12 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
     /// One non-speculative decode step for the sticky fallback: feed the last
     /// sampled token, sample the next, and commit exactly one position — no
     /// rewind is ever needed, so no rewindability is required.
-    private mutating func plainRound() {
+    private mutating func plainRound() throws(TokenSelectionError) {
         let result = mainModel(y[text: .newAxis], cache: mainCache, state: state)
         mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
         state = result.state
         telemetry.recordPlainStep()
+        try TokenSelectionError.validate(result.logits)
         let modelLogits = result.logits[0..., -1, 0...]
         let logits =
             processor?.process(logits: modelLogits, keepingInput: reportsModelLogits)
@@ -2099,6 +2136,9 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
         if pendingIndex < pendingTokens.count {
             return dequeuePendingToken()
         }
+        if tokenSelectionFailure != nil {
+            return nil
+        }
 
         // Run a new speculation round. Pooled: a round runs draft + verify
         // forwards whose autoreleased MLX temporaries otherwise accumulate
@@ -2118,6 +2158,8 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
     }
 
 }
+
+extension SpeculativeTokenIterator: TokenSelectionFailureReporting {}
 
 extension SpeculativeTokenIterator: GenerationFinalizingTokenIterator {
     mutating func finalizeGeneration() {
@@ -2816,6 +2858,8 @@ struct RecordedGenerationResult {
     let generatedTokens: [Int]
     let state: LMOutput.State?
     let mtpDrafterContinuation: MTPDrafterContinuation?
+    /// Set when the iterator stopped on malformed logits; ``ChatSession`` throws it.
+    var tokenSelectionFailure: TokenSelectionError? = nil
 }
 
 func generateTaskRecordingTokens<TOKEN: TokenIteratorProtocol>(
@@ -3314,7 +3358,9 @@ private struct RecordingGeneratedTokens: GeneratedTokenCollector {
             RecordedGenerationResult(
                 generatedTokens: tokens,
                 state: iterator.state,
-                mtpDrafterContinuation: mtpContinuation))
+                mtpDrafterContinuation: mtpContinuation,
+                tokenSelectionFailure: (iterator as? any TokenSelectionFailureReporting)?
+                    .tokenSelectionFailure))
     }
 }
 
