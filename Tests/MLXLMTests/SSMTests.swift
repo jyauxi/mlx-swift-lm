@@ -126,7 +126,9 @@ private func expectAllClose(
     }
 }
 
-@Test func testSSMAttnPreservesRecurrentStateDTypeAcrossChunks() throws {
+/// As in mlx-lm, the output keeps the input dtype and the recurrent state stays float32:
+/// rounding the state to bfloat16 at every step adds up over a long decode.
+@Test func testSSMAttnKeepsFloat32RecurrentStateForBFloat16Inputs() throws {
     withRandomState(MLXRandom.RandomState(seed: 7)) {
         let dtype = DType.bfloat16
         let batch = 1
@@ -157,7 +159,19 @@ private func expectAllClose(
         eval(freshY, freshState)
 
         #expect(freshY.dtype == dtype)
-        #expect(freshState.dtype == dtype)
+        #expect(freshState.dtype == .float32)
+
+        let (_, float32State) = ssmAttn(
+            x: x.asType(.float32),
+            ALog: aLog,
+            B: B.asType(.float32),
+            C: C.asType(.float32),
+            D: D,
+            dt: dt,
+            dtBias: dtBias,
+            step: 2
+        )
+        expectAllClose(freshState, float32State, label: "state")
 
         let previousState = MLXRandom.normal([batch, heads, headDim, stateDim]).asType(dtype)
         let (continuedY, continuedState) = ssmAttn(
@@ -174,6 +188,6 @@ private func expectAllClose(
         eval(continuedY, continuedState)
 
         #expect(continuedY.dtype == dtype)
-        #expect(continuedState.dtype == previousState.dtype)
+        #expect(continuedState.dtype == .float32)
     }
 }
