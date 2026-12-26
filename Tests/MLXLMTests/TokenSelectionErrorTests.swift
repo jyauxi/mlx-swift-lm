@@ -178,6 +178,8 @@ struct TokenSelectionErrorTests {
             numDraftTokens: 2)
         var tokens = [Int]()
         while let token = iterator.next() { tokens.append(token) }
+        // Every streaming caller finalizes, after a failure too.
+        iterator.finalizeGeneration()
         #expect(iterator.tokenSelectionFailure != nil)
         #expect(tokens.count < 8)
     }
@@ -192,8 +194,34 @@ struct TokenSelectionErrorTests {
             numDraftTokens: 2)
         var tokens = [Int]()
         while let token = iterator.next() { tokens.append(token) }
+        // Every streaming caller finalizes, after a failure too.
+        iterator.finalizeGeneration()
         #expect(iterator.tokenSelectionFailure != nil)
         #expect(tokens.isEmpty)
+    }
+
+    /// The prompt repeats the model's own token cycle, so lookup proposes from the first step
+    /// and the failing call is a verification pass, with and without a logit processor.
+    @Test(arguments: [false, true])
+    func promptLookupStopsAndRecordsTheFailure(withProcessor: Bool) throws {
+        var cycle: [Int32] = [0]
+        while cycle.count < 60 { cycle.append((cycle.last! * 31 + 7) % 100) }
+        let main = FailingLogitsModel(failAtCall: 2, usesCache: true)
+        var iterator = try PromptLookupTokenIterator(
+            input: LMInput(tokens: MLXArray(cycle)), model: main,
+            parameters: GenerateParameters(
+                maxTokens: 8, temperature: 0,
+                repetitionPenalty: withProcessor ? 1.0001 : nil),
+            configuration: .init(
+                maxDraftTokens: 3, maxNGramLength: 2, minNGramLength: 1,
+                minimumOccurrences: 1, minimumConfidence: 0, adaptive: false))
+        var tokens = [Int]()
+        while let token = iterator.next() { tokens.append(token) }
+        #expect(iterator.tokenSelectionFailure != nil)
+        #expect(iterator.lookupMissCount == 0)
+        #expect(tokens.isEmpty)
+        iterator.finish()
+        #expect(iterator.next() == nil)
     }
 
     @Test func speculativePrefillThrows() {
