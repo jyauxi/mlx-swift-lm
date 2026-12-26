@@ -165,7 +165,6 @@ public func ssmAttn(
     let A = -MLX.exp(ALog).asType(dt.dtype)
     let dtA = dt * A.reshaped(1, 1, -1)
     let dtx = dt.reshaped(b, l, h, 1) * x
-    let stateType = state?.dtype ?? x.dtype
 
     func stepForward(
         dtx: MLXArray,
@@ -217,7 +216,7 @@ public func ssmAttn(
                 expandedDimensions(lengths .< 0, axes: [1, 2, 3]), state, nextState)
         }
 
-        return (y.asType(x.dtype), nextState.asType(stateType))
+        return (y.asType(x.dtype), nextState)
     }
 
     var ys = [MLXArray]()
