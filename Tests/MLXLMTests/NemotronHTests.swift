@@ -821,6 +821,7 @@ public class NemotronHTests: XCTestCase {
         XCTAssertEqual(reasoning.startDelimiter, "<think>")
         XCTAssertEqual(reasoning.endDelimiter, "</think>")
         XCTAssertFalse(reasoning.isSpecialToken)
+        XCTAssertEqual(reasoning.budgetTransition, .immediate)
         let off = try XCTUnwrap(
             reasoning.promptStrategy.additionalContext(forThinkingEnabled: false))
         XCTAssertEqual(off["enable_thinking"] as? Bool, false)
