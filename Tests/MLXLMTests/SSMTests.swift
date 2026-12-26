@@ -178,6 +178,34 @@ private func expectAllClose(
     }
 }
 
+/// Right-padding a row that already has a state must not change its output or its next state.
+@Test func testSSMAttnRightPaddingWithPriorStateMatchesUnpadded() {
+    withRandomState(MLXRandom.RandomState(seed: 15)) {
+        let length = 5
+        let padded = length + 2
+        let x = MLXRandom.normal([1, padded, 4, 3])
+        let aLog = MLXRandom.normal([4]) * 0.1
+        let B = MLXRandom.normal([1, padded, 2, 8]) * 0.2
+        let C = MLXRandom.normal([1, padded, 2, 8]) * 0.2
+        let D = MLXRandom.normal([4])
+        let dt = MLXRandom.normal([1, padded, 4]) * 0.1
+        let dtBias = MLXRandom.normal([4]) * 0.1
+        let state = MLXRandom.normal([1, 4, 3, 8])
+
+        let (expectedY, expectedState) = ssmAttn(
+            x: x[0..., ..<length], ALog: aLog, B: B[0..., ..<length], C: C[0..., ..<length],
+            D: D, dt: dt[0..., ..<length], dtBias: dtBias, state: state)
+
+        let mask = MLXArray((0 ..< padded).map { $0 < length }, [1, padded])
+        let (y, nextState) = ssmAttn(
+            x: x, ALog: aLog, B: B, C: C, D: D, dt: dt, dtBias: dtBias, state: state,
+            mask: mask, lengths: MLXArray([Int32(length)]))
+
+        expectAllClose(y[0..., ..<length], expectedY, label: "output")
+        expectAllClose(nextState, expectedState, label: "state")
+    }
+}
+
 /// Compare two `segsum` results that may hold -inf at masked positions.
 private func expectSameSegsum(_ actual: MLXArray, _ expected: MLXArray, label: String) {
     guard actual.shape == expected.shape else {
